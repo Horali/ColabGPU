@@ -1,0 +1,613 @@
+"""Headless WSL2 google-colab-cli wrapper with strict GPU guard and zero-Drive shim."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+import time
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+from . import DEFAULT_LOGS_DIR, FACTORY_ROOT
+
+WSL_DISTRO: str = "Ubuntu"
+WSL_ENV_SCRIPT: str = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env.sh"
+
+GPU_CU_RATES: dict[str, float] = {
+    "G4": 8.0,
+    "A100": 12.5,
+    "H100": 19.0,
+}
+
+_APPROVED_GPU_TOKENS: tuple[str, ...] = ("rtx pro 6000", "blackwell", "a100", "h100", "h200")
+_FORBIDDEN_GPU_TOKENS: tuple[str, ...] = ("t4", "tesla t4", "l4", "no_gpu", "cpu")
+_FORBIDDEN_DRIVE_NAMES: tuple[str, ...] = ("mlbb-bbai-lab", "mlbb_bbai_colab_pack")
+
+_WIN_DRIVE_RE = re.compile(r"^([a-zA-Z]):[\\/](.*)$")
+_WSL_MOUNT_RE = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
+
+_SESSION_LOST_PATTERNS: tuple[str, ...] = (
+    "session not found",
+    "appears to be lost",
+    "404",
+    "401",
+    "not found",
+    "no active sessions",
+)
+_CAPACITY_PATTERNS: tuple[str, ...] = (
+    "503",
+    "service unavailable",
+    "capacity",
+    "unavailable",
+    "resource exhausted",
+    "no gpu",
+    "400",
+)
+_AUTH_ERROR_PATTERNS: tuple[str, ...] = (
+    "enter the authorization code",
+    "no valid default credentials",
+    "invalid_grant",
+    "could not refresh",
+    "403",
+)
+
+
+class ColabRunnerError(RuntimeError):
+    """Base error for headless Colab operations."""
+
+
+class WrongGpuError(ColabRunnerError):
+    """Raised when Colab assigns an unapproved GPU (L4, T4, or CPU)."""
+
+
+class ColabSessionLostError(ColabRunnerError):
+    """Raised when a remote Colab runtime disconnects or returns 401/404."""
+
+
+class ColabAuthError(ColabRunnerError):
+    """Raised when OAuth credentials are missing, expired, or require interactive login."""
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Captured result from invoking a WSL/Colab command."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+    @property
+    def combined(self) -> str:
+        return f"{self.stdout}\n{self.stderr}".strip()
+
+
+CommandRunner = Callable[..., CommandResult]
+
+
+def win_to_wsl_path(path: str | Path) -> str:
+    """Convert a Windows drive path (e.g. ``C:\\foo``) to WSL ``/mnt/c/foo``."""
+    raw = str(path).strip()
+    if raw.startswith("/"):
+        return raw
+    m = _WIN_DRIVE_RE.match(raw)
+    if m:
+        drive = m.group(1).lower()
+        rest = m.group(2).replace("\\", "/").lstrip("/")
+        return f"/mnt/{drive}/{rest}"
+    return raw.replace("\\", "/")
+
+
+def wsl_to_win_path(wsl_path: str) -> Path:
+    """Convert a WSL ``/mnt/<drive>/...`` path to a Windows ``Path``."""
+    raw = str(wsl_path).strip()
+    m = _WSL_MOUNT_RE.match(raw)
+    if m:
+        drive = m.group(1).upper()
+        rest = m.group(2).replace("/", "\\")
+        return Path(f"{drive}:\\{rest}")
+    return Path(raw)
+
+
+def _assert_safe_drive_rel(drive_root_rel: str | None) -> None:
+    if not drive_root_rel:
+        return
+    low = drive_root_rel.lower()
+    for bad in _FORBIDDEN_DRIVE_NAMES:
+        if bad in low:
+            raise ValueError(f"Refusing forbidden Drive folder reference: {drive_root_rel!r}")
+
+
+def parse_nvidia_smi_gpu(output: str) -> str:
+    """Extract the first non-empty GPU line from ``nvidia-smi`` CSV output."""
+    for line in (output or "").splitlines():
+        clean = line.strip()
+        if clean:
+            return clean
+    return "NO_GPU"
+
+
+def is_approved_gpu(gpu_line: str) -> bool:
+    """Return True strictly for G4 (RTX PRO 6000 / Blackwell), A100, or H100/H200."""
+    low = (gpu_line or "").strip().lower()
+    if not low or low == "no_gpu":
+        return False
+    # Guard against T4 / L4 (avoid matching L40 if ever present, though L40 is also unapproved).
+    for bad in _FORBIDDEN_GPU_TOKENS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(bad)}(?![a-z0-9])", low):
+            return False
+    return any(ok in low for ok in _APPROVED_GPU_TOKENS)
+
+
+def classify_gpu_tier(gpu_line: str) -> str:
+    """Map an ``nvidia-smi`` name to canonical tier ``G4``, ``A100``, or ``H100``."""
+    low = (gpu_line or "").lower()
+    if "h100" in low or "h200" in low:
+        return "H100"
+    if "a100" in low:
+        return "A100"
+    if "rtx pro 6000" in low or "blackwell" in low or "g4" in low:
+        return "G4"
+    return "G4"
+
+
+def estimate_cu_burn(gpu_tier: str, elapsed_seconds: float) -> float:
+    """Estimate compute units burned from GPU tier rate and active elapsed seconds."""
+    rate = GPU_CU_RATES.get(gpu_tier.upper(), 8.0)
+    return max(0.0, (elapsed_seconds / 3600.0) * rate)
+
+
+def default_wsl_runner(
+    args: Sequence[str],
+    *,
+    timeout_s: float | None = None,
+    log_file: Path | None = None,
+) -> CommandResult:
+    """Execute a ``colab ...`` command inside WSL2 ``Ubuntu`` with PlaintextKeyring env."""
+    quoted = " ".join(shlex.quote(a) for a in args)
+    bash_cmd = f"source {shlex.quote(WSL_ENV_SCRIPT)} && {quoted}"
+    full_cmd = ["wsl.exe", "-d", WSL_DISTRO, "--", "bash", "-c", bash_cmd]
+
+    if log_file is None:
+        try:
+            proc = subprocess.run(
+                full_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                stdin=subprocess.DEVNULL,
+            )
+            return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+            raise ColabRunnerError(f"Command timed out after {timeout_s}s: {quoted}\n{out}\n{err}") from exc
+
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    stdout_chunks: list[str] = []
+    proc = subprocess.Popen(
+        full_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    deadline = (time.monotonic() + timeout_s) if timeout_s else None
+    try:
+        assert proc.stdout is not None
+        with log_file.open("a", encoding="utf-8", errors="replace") as lf:
+            while True:
+                if deadline is not None and time.monotonic() > deadline:
+                    proc.kill()
+                    raise ColabRunnerError(f"Job exceeded max wall-clock timeout ({timeout_s:.0f}s)")
+                line = proc.stdout.readline()
+                if line:
+                    stdout_chunks.append(line)
+                    lf.write(line)
+                    lf.flush()
+                elif proc.poll() is not None:
+                    break
+                else:
+                    time.sleep(0.1)
+            rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    return CommandResult(rc, "".join(stdout_chunks), "")
+
+
+class ColabRunner:
+    """Headless orchestrator around ``google-colab-cli`` running in WSL2 Ubuntu."""
+
+    def __init__(
+        self,
+        *,
+        worker_id: int = 1,
+        command_runner: CommandRunner = default_wsl_runner,
+        logs_dir: Path = DEFAULT_LOGS_DIR,
+        exec_idle_timeout_s: float = 1800.0,
+    ) -> None:
+        self.worker_id = int(worker_id)
+        self._run = command_runner
+        self.logs_dir = Path(logs_dir)
+        self.exec_idle_timeout_s = float(exec_idle_timeout_s)
+
+    def config_path_wsl(self) -> str:
+        """Isolated per-worker session config path inside WSL ``~/.config/colab-cli``."""
+        return f"~/.config/colab-cli/worker_{self.worker_id}.json"
+
+    def _build_cmd(self, subargs: Sequence[str], *, use_worker_config: bool = True) -> list[str]:
+        cmd = ["colab"]
+        if use_worker_config:
+            # Expand tilde cleanly in bash via $HOME if needed, or pass explicit relative under $HOME:
+            cmd.extend(["--config", f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json"])
+        cmd.extend(subargs)
+        return cmd
+
+    def _invoke(
+        self,
+        subargs: Sequence[str],
+        *,
+        use_worker_config: bool = True,
+        timeout_s: float | None = 120.0,
+        log_file: Path | None = None,
+        check: bool = True,
+    ) -> CommandResult:
+        cmd = self._build_cmd(subargs, use_worker_config=use_worker_config)
+        res = self._run(cmd, timeout_s=timeout_s, log_file=log_file)
+        if check and res.returncode != 0:
+            low = res.combined.lower()
+            if any(p in low for p in _AUTH_ERROR_PATTERNS):
+                raise ColabAuthError(f"Colab authentication required or expired. Run .\\g4.ps1 auth.\n{res.combined}")
+            if any(p in low for p in _SESSION_LOST_PATTERNS):
+                raise ColabSessionLostError(f"Colab session lost/404: {res.combined}")
+            raise ColabRunnerError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.combined}")
+        return res
+
+    def check_whoami(self) -> CommandResult:
+        """Verify active Google identity and scopes (`0` CU)."""
+        return self._invoke(["whoami"], use_worker_config=False, timeout_s=30.0, check=False)
+
+    def test_public_api(self) -> CommandResult:
+        """Probe Colab Public and Tunnel API access (`0` CU)."""
+        return self._invoke(["test-public-api"], use_worker_config=False, timeout_s=30.0, check=False)
+
+    def get_usage(self) -> CommandResult:
+        """Fetch live Colab CU rate and remaining balance (`0` CU)."""
+        return self._invoke(["usage"], use_worker_config=False, timeout_s=30.0, check=False)
+
+    def list_sessions(self) -> CommandResult:
+        """List active Colab sessions on the account (`0` CU)."""
+        return self._invoke(["sessions"], use_worker_config=True, timeout_s=30.0, check=False)
+
+    def stop_session(self, session: str) -> None:
+        """Best-effort stop for ``session`` so zero idle CU burns."""
+        self._invoke(["stop", "-s", session], use_worker_config=True, timeout_s=60.0, check=False)
+
+    def stop_all_sessions(self) -> None:
+        """Best-effort stop for all sessions tracked by this worker config."""
+        self._invoke(["stop", "--all"], use_worker_config=True, timeout_s=60.0, check=False)
+
+    def verify_gpu_or_abort(self, session: str) -> tuple[str, str]:
+        """Verify attached GPU is G4/A100/H100 via ``nvidia-smi``; stop immediately if not."""
+        py = (
+            "import subprocess; "
+            "r=subprocess.run(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'],"
+            "capture_output=True,text=True); "
+            "print(r.stdout.strip() if r.returncode==0 and r.stdout.strip() else 'NO_GPU')"
+        )
+        res = self._exec_inline(session, py, timeout_s=90.0)
+        gpu_line = parse_nvidia_smi_gpu(res.stdout)
+        if not is_approved_gpu(gpu_line):
+            self.stop_session(session)
+            raise WrongGpuError(
+                f"ABORTED & STOPPED session '{session}': unapproved GPU {gpu_line!r}. "
+                "Only G4 (RTX PRO 6000 / Blackwell), A100, and H100 are permitted (never L4/T4/CPU)."
+            )
+        return gpu_line, classify_gpu_tier(gpu_line)
+
+    def ensure_session(
+        self,
+        session: str,
+        *,
+        gpu: str = "G4",
+        allow_a100_fallback: bool = True,
+    ) -> tuple[str, str]:
+        """Ensure an active, GPU-verified Colab runtime for ``session``."""
+        target = gpu.strip().upper()
+        if target not in ("G4", "A100", "H100"):
+            raise WrongGpuError(f"Requested unapproved GPU {gpu!r}. Use G4, A100, or H100.")
+
+        status = self._invoke(["status", "-s", session], use_worker_config=True, timeout_s=45.0, check=False)
+        if status.returncode == 0 and not any(p in status.combined.lower() for p in _SESSION_LOST_PATTERNS):
+            try:
+                return self.verify_gpu_or_abort(session)
+            except ColabSessionLostError:
+                self.stop_session(session)
+
+        candidates = [target]
+        if allow_a100_fallback and target == "G4":
+            candidates.append("A100")
+
+        last_err: Exception | None = None
+        for cand in candidates:
+            new_cmd = ["new", "-s", session, "--gpu", cand]
+            if cand == "A100":
+                new_cmd.append("--high-mem")
+            try:
+                self._invoke(new_cmd, use_worker_config=True, timeout_s=180.0, check=True)
+                return self.verify_gpu_or_abort(session)
+            except ColabAuthError:
+                raise
+            except WrongGpuError:
+                raise
+            except ColabRunnerError as exc:
+                last_err = exc
+                low = str(exc).lower()
+                if any(p in low for p in _CAPACITY_PATTERNS) and cand != candidates[-1]:
+                    continue
+                raise
+        assert last_err is not None
+        raise last_err
+
+    def _exec_inline(self, session: str, python_code: str, *, timeout_s: float = 120.0) -> CommandResult:
+        """Execute a short Python snippet by writing a temp file in ``logs/`` (no shell escaping bugs)."""
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            suffix=".py",
+            prefix=f"inline_w{self.worker_id}_",
+            dir=self.logs_dir,
+            delete=False,
+        ) as tf:
+            tf.write(python_code)
+            tmp_path = Path(tf.name)
+        try:
+            wsl_file = win_to_wsl_path(tmp_path)
+            return self._invoke(
+                ["exec", "-s", session, "--timeout", str(int(timeout_s)), "-f", wsl_file],
+                use_worker_config=True,
+                timeout_s=timeout_s + 30.0,
+                check=True,
+            )
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def install_headless_drive_shim(self, session: str, *, drive_root_rel: str | None = None) -> None:
+        """Stub ``google.colab.drive.mount`` to use local VM disk (zero real Drive touches)."""
+        _assert_safe_drive_rel(drive_root_rel)
+        subdirs = ["bundles", "datasets", "checkpoints", "exports", "logs"]
+        rel_repr = repr(drive_root_rel or "")
+        code = (
+            "import os, pathlib, sys, types\n"
+            "base = pathlib.Path('/content/drive/MyDrive')\n"
+            "base.mkdir(parents=True, exist_ok=True)\n"
+            f"rel = {rel_repr}\n"
+            "if rel:\n"
+            "    root = base / rel\n"
+            "    root.mkdir(parents=True, exist_ok=True)\n"
+            f"    for sub in {subdirs!r}:\n"
+            "        (root / sub).mkdir(parents=True, exist_ok=True)\n"
+            "try:\n"
+            "    import google.colab.drive as _gd\n"
+            "except Exception:\n"
+            "    gc = sys.modules.setdefault('google.colab', types.ModuleType('google.colab'))\n"
+            "    _gd = types.ModuleType('google.colab.drive')\n"
+            "    gc.drive = _gd\n"
+            "    sys.modules['google.colab.drive'] = _gd\n"
+            "def _headless_mount(mountpoint='/content/drive', force_remount=False, timeout_ms=120000, readonly=False):\n"
+            "    pathlib.Path(mountpoint, 'MyDrive').mkdir(parents=True, exist_ok=True)\n"
+            "    print(f'[headless] drive.mount skipped; local workspace at {mountpoint}')\n"
+            "_gd.mount = _headless_mount\n"
+        )
+        self._exec_inline(session, code, timeout_s=60.0)
+
+    def _resolve_local_upload_targets(self, upload_paths: Sequence[str]) -> list[Path]:
+        resolved: list[Path] = []
+        for raw in upload_paths:
+            p = Path(raw)
+            if any(ch in raw for ch in ("*", "?", "[")):
+                parent = p.parent if p.parent != Path("") else FACTORY_ROOT
+                matches = sorted(parent.glob(p.name))
+                if not matches:
+                    raise FileNotFoundError(f"Upload glob matched 0 files: {raw}")
+                resolved.extend(matches)
+            else:
+                if not p.exists():
+                    raise FileNotFoundError(f"Upload path missing: {raw}")
+                resolved.append(p)
+        return resolved
+
+    def upload_inputs(
+        self,
+        session: str,
+        upload_paths: Sequence[str],
+        *,
+        remote_dir: str,
+        drive_root_rel: str | None = None,
+    ) -> list[str]:
+        """Upload files/dirs to ``remote_dir`` on the VM (and mirror bundles into local VM Drive dir)."""
+        _assert_safe_drive_rel(drive_root_rel)
+        targets = self._resolve_local_upload_targets(upload_paths)
+        if not targets and not drive_root_rel:
+            return []
+
+        mkdir_code = f"import pathlib; pathlib.Path({remote_dir!r}).mkdir(parents=True, exist_ok=True)"
+        self._exec_inline(session, mkdir_code, timeout_s=60.0)
+
+        uploaded: list[str] = []
+        for item in targets:
+            if item.is_file():
+                remote_target = f"{remote_dir.rstrip('/')}/{item.name}"
+                self._invoke(
+                    ["upload", "-s", session, win_to_wsl_path(item), remote_target],
+                    use_worker_config=True,
+                    timeout_s=600.0,
+                    check=True,
+                )
+                uploaded.append(remote_target)
+                if drive_root_rel and item.suffix.lower() == ".zip":
+                    bundles_dest = f"/content/drive/MyDrive/{drive_root_rel.strip('/')}/bundles/{item.name}"
+                    copy_code = (
+                        "import pathlib, shutil\n"
+                        f"dst = pathlib.Path({bundles_dest!r}); dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                        f"shutil.copy2({remote_target!r}, dst)\n"
+                    )
+                    self._exec_inline(session, copy_code, timeout_s=120.0)
+            elif item.is_dir():
+                self.logs_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    suffix=".zip", prefix=f"up_{item.name}_", dir=self.logs_dir, delete=False
+                ) as tf:
+                    zip_local = Path(tf.name)
+                try:
+                    with zipfile.ZipFile(zip_local, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for child in sorted(item.rglob("*")):
+                            if not child.is_file():
+                                continue
+                            rel = child.relative_to(item)
+                            if any(part in ("__pycache__", ".git", ".pytest_cache") for part in rel.parts):
+                                continue
+                            if child.suffix.lower() in (".pyc", ".pyo"):
+                                continue
+                            zf.write(child, arcname=rel.as_posix())
+                    remote_zip = f"{remote_dir.rstrip('/')}/_{item.name}.zip"
+                    remote_extract = f"{remote_dir.rstrip('/')}/{item.name}"
+                    self._invoke(
+                        ["upload", "-s", session, win_to_wsl_path(zip_local), remote_zip],
+                        use_worker_config=True,
+                        timeout_s=600.0,
+                        check=True,
+                    )
+                    extract_code = (
+                        "import pathlib, zipfile\n"
+                        f"dst = pathlib.Path({remote_extract!r}); dst.mkdir(parents=True, exist_ok=True)\n"
+                        f"with zipfile.ZipFile({remote_zip!r}, 'r') as zf: zf.extractall(dst)\n"
+                        f"pathlib.Path({remote_zip!r}).unlink(missing_ok=True)\n"
+                    )
+                    self._exec_inline(session, extract_code, timeout_s=180.0)
+                    uploaded.append(remote_extract)
+                finally:
+                    zip_local.unlink(missing_ok=True)
+        return uploaded
+
+    def install_packages(self, session: str, packages: Sequence[str]) -> None:
+        """Install optional pip packages on the remote VM."""
+        clean = [p.strip() for p in packages if p and p.strip()]
+        if not clean:
+            return
+        self._invoke(
+            ["install", "-s", session, *clean],
+            use_worker_config=True,
+            timeout_s=600.0,
+            check=True,
+        )
+
+    def _prepare_notebook_copy(self, script_path: Path, job_name: str) -> Path:
+        """Copy an ``.ipynb`` into ``logs/`` so ``colab exec`` never litters source repos."""
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", job_name)
+        staged = self.logs_dir / f"{safe}_staged.ipynb"
+        shutil.copy2(script_path, staged)
+        return staged
+
+    def exec_job(
+        self,
+        session: str,
+        *,
+        job_name: str,
+        script_path: str | Path,
+        env_vars: Mapping[str, str] | None = None,
+        max_hours: float = 10.0,
+        log_file: Path | None = None,
+    ) -> CommandResult:
+        """Run a ``.py`` or ``.ipynb`` file in ``session`` while streaming logs."""
+        src = Path(script_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Job script not found: {src}")
+
+        staged_nb: Path | None = None
+        target = src
+        if src.suffix.lower() == ".ipynb":
+            staged_nb = self._prepare_notebook_copy(src, job_name)
+            target = staged_nb
+
+        cmd = [
+            "exec",
+            "-s",
+            session,
+            "--timeout",
+            str(int(self.exec_idle_timeout_s)),
+            "-f",
+            win_to_wsl_path(target),
+        ]
+        for k, v in sorted((env_vars or {}).items()):
+            cmd.extend(["--env", f"{k}={v}"])
+
+        log_dest = log_file or (self.logs_dir / f"job_{job_name}.log")
+        return self._invoke(
+            cmd,
+            use_worker_config=True,
+            timeout_s=max(60.0, float(max_hours) * 3600.0),
+            log_file=log_dest,
+            check=True,
+        )
+
+    def download_outputs(
+        self,
+        session: str,
+        download_map: Mapping[str, str],
+    ) -> list[Path]:
+        """Download exact paths, directories, or glob patterns from the VM to Windows."""
+        if not download_map:
+            return []
+        downloaded: list[Path] = []
+        patterns = list(download_map.keys())
+        expand_code = (
+            "import glob, json, pathlib\n"
+            f"pats = {patterns!r}\n"
+            "out = {}\n"
+            "for p in pats:\n"
+            "    pp = pathlib.Path(p)\n"
+            "    if p.endswith('/') or (pp.exists() and pp.is_dir()):\n"
+            "        files = sorted(str(x) for x in pp.rglob('*') if x.is_file())\n"
+            "    else:\n"
+            "        files = sorted(str(x) for x in glob.glob(p, recursive=True) if pathlib.Path(x).is_file())\n"
+            "    out[p] = files\n"
+            "print('__DL_JSON__' + json.dumps(out))\n"
+        )
+        res = self._exec_inline(session, expand_code, timeout_s=120.0)
+        mapping: dict[str, list[str]] = {}
+        for line in res.stdout.splitlines():
+            if "__DL_JSON__" in line:
+                payload = line.split("__DL_JSON__", 1)[1].strip()
+                mapping = json.loads(payload)
+                break
+
+        for remote_pat, local_dest_raw in download_map.items():
+            files = mapping.get(remote_pat, [])
+            local_dest = Path(local_dest_raw)
+            local_dest.mkdir(parents=True, exist_ok=True)
+            for remote_file in files:
+                dest_file = local_dest / Path(remote_file).name
+                self._invoke(
+                    ["download", "-s", session, remote_file, win_to_wsl_path(dest_file)],
+                    use_worker_config=True,
+                    timeout_s=600.0,
+                    check=True,
+                )
+                downloaded.append(dest_file)
+        return downloaded

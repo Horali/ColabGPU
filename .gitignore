@@ -18,10 +18,17 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
 *.pt
 *.pth
 *.bin
 *.onnx
+
+# Factory runtime, logs, outputs & SQLite queues
+queue/
+logs/
+outputs/
+*.sqlite3*
 
 # Data & Media
 data/

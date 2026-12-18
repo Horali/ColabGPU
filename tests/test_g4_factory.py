@@ -1,0 +1,338 @@
+"""Offline unit tests for ColabGPU headless 24/7 G4 factory."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any, Sequence
+
+import pytest
+
+from factory.colab_runner import (
+    ColabRunner,
+    ColabSessionLostError,
+    CommandResult,
+    WrongGpuError,
+    classify_gpu_tier,
+    is_approved_gpu,
+    win_to_wsl_path,
+    wsl_to_win_path,
+)
+from factory.data_feeder import DEFAULT_CATALOG_PATH, inspect_or_feed, load_catalog
+from factory.g4_daemon import G4Daemon
+from factory.queue_db import QueueDB
+
+
+class FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class RecordingWslRunner:
+    """Mock WSL colab CLI runner recording every invocation."""
+
+    def __init__(self, gpu_line: str = "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB") -> None:
+        self.gpu_line = gpu_line
+        self.calls: list[list[str]] = []
+        self.fail_g4_capacity = False
+        self.exec_failures_remaining = 0
+        self.status_alive = False
+        self.download_payload_files: dict[str, list[str]] = {}
+
+    def __call__(
+        self,
+        args: Sequence[str],
+        *,
+        timeout_s: float | None = None,
+        log_file: Path | None = None,
+    ) -> CommandResult:
+        cmd = list(args)
+        self.calls.append(cmd)
+        subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+
+        if subcmd == "status":
+            if self.status_alive:
+                return CommandResult(0, "RUNNING", "")
+            return CommandResult(1, "", "Session not found")
+
+        if subcmd == "new":
+            if "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "G4" and self.fail_g4_capacity:
+                return CommandResult(1, "", "503 Service Unavailable: capacity exhausted")
+            self.status_alive = True
+            return CommandResult(0, "Created session", "")
+
+        if subcmd == "stop":
+            self.status_alive = False
+            return CommandResult(0, "Stopped", "")
+
+        if subcmd in ("upload", "install"):
+            return CommandResult(0, "OK", "")
+
+        if subcmd == "download":
+            dest_wsl = cmd[-1]
+            win_dest = wsl_to_win_path(dest_wsl)
+            win_dest.parent.mkdir(parents=True, exist_ok=True)
+            win_dest.write_text("dummy_artifact", encoding="utf-8")
+            return CommandResult(0, "Downloaded", "")
+
+        if subcmd == "exec":
+            f_idx = cmd.index("-f") + 1 if "-f" in cmd else -1
+            target_win = wsl_to_win_path(cmd[f_idx]) if f_idx >= 0 else None
+            content = target_win.read_text(encoding="utf-8") if target_win and target_win.exists() else ""
+
+            if "nvidia-smi" in content:
+                return CommandResult(0, self.gpu_line + "\n", "")
+            if "__DL_JSON__" in content:
+                return CommandResult(0, "__DL_JSON__" + json.dumps(self.download_payload_files) + "\n", "")
+            if "google.colab.drive" in content or "mkdir(parents=True" in content:
+                return CommandResult(0, "OK\n", "")
+
+            if self.exec_failures_remaining > 0:
+                self.exec_failures_remaining -= 1
+                self.status_alive = False
+                return CommandResult(1, "", "[colab] Session appears to be lost (404)")
+
+            if log_file is not None:
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+                log_file.write_text("Training done\n", encoding="utf-8")
+            return CommandResult(0, "Training done\n", "")
+
+        return CommandResult(0, "", "")
+
+
+def test_path_conversions() -> None:
+    assert win_to_wsl_path(r"C:\Users\child\PROJECTS\ColabGPU\a.py") == "/mnt/c/Users/child/PROJECTS/ColabGPU/a.py"
+    assert win_to_wsl_path("/content/out.zip") == "/content/out.zip"
+    assert wsl_to_win_path("/mnt/c/Users/child/out.zip") == Path(r"C:\Users\child\out.zip")
+
+
+def test_queue_db_crud_priority_retries_and_cu_cap(tmp_path: Path) -> None:
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    db.init_db()
+
+    with pytest.raises(ValueError, match="L4/T4"):
+        db.enqueue_job(name="bad_gpu", project="X", script_path="train.py", gpu="L4")
+
+    id_low = db.enqueue_job(name="low_prio", project="QuantBot", script_path="a.py", priority=50, gpu="G4")
+    id_high = db.enqueue_job(name="high_prio", project="ClipMaker", script_path="b.py", priority=10, gpu="G4")
+    assert id_high > id_low
+
+    first = db.claim_next_job(worker_id=1)
+    assert first is not None and first.name == "high_prio" and first.status == "running"
+
+    # Orphan recovery puts running job back to pending
+    assert db.recover_orphaned_jobs(worker_id=1) == 1
+    reclaimed = db.claim_next_job(worker_id=1)
+    assert reclaimed is not None and reclaimed.name == "high_prio"
+
+    # Retry transitions until exhausted
+    assert db.mark_failed_or_retry(reclaimed.id, error="err1") == "pending"
+    j = db.claim_next_job(1)
+    assert j is not None and db.mark_failed_or_retry(j.id, error="err2") == "pending"
+    j = db.claim_next_job(1)
+    assert j is not None and db.mark_failed_or_retry(j.id, error="err3") == "pending"
+    j = db.claim_next_job(1)
+    assert j is not None and db.mark_failed_or_retry(j.id, error="err4") == "failed"
+
+    db.record_session_cu(
+        session_name="g4_factory_w1",
+        worker_id=1,
+        gpu_type="G4",
+        started_at="2026-12-18T10:00:00Z",
+        stopped_at="2026-12-18T12:00:00Z",
+        estimated_cu=16.5,
+        job_name="high_prio",
+    )
+    assert pytest.approx(db.total_cu_used(), rel=1e-6) == 16.5
+    summary = db.get_status_summary(cu_cap=1700.0)
+    assert summary["counts"]["failed"] == 1
+    assert summary["counts"]["pending"] == 1
+    assert summary["cu_remaining"] == pytest.approx(1683.5, rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    "gpu_line,expected_ok,expected_tier",
+    [
+        ("NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB", True, "G4"),
+        ("NVIDIA A100-SXM4-80GB, 81920 MiB", True, "A100"),
+        ("NVIDIA H100 80GB HBM3, 81559 MiB", True, "H100"),
+        ("NVIDIA L4, 23034 MiB", False, "G4"),
+        ("Tesla T4, 15360 MiB", False, "G4"),
+        ("NVIDIA L40S, 46068 MiB", False, "G4"),
+        ("NO_GPU", False, "G4"),
+    ],
+)
+def test_gpu_guard_classification(gpu_line: str, expected_ok: bool, expected_tier: str) -> None:
+    assert is_approved_gpu(gpu_line) is expected_ok
+    if expected_ok:
+        assert classify_gpu_tier(gpu_line) == expected_tier
+
+
+def test_wrong_gpu_triggers_immediate_stop(tmp_path: Path) -> None:
+    rec = RecordingWslRunner(gpu_line="Tesla T4, 15360 MiB")
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    with pytest.raises(WrongGpuError, match="T4"):
+        runner.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=False)
+    stop_calls = [c for c in rec.calls if "stop" in c]
+    assert len(stop_calls) >= 1
+    assert all("drivemount" not in c for c in rec.calls)
+
+
+def test_g4_capacity_falls_back_to_a100(tmp_path: Path) -> None:
+    rec = RecordingWslRunner(gpu_line="NVIDIA A100-SXM4-80GB, 81920 MiB")
+    rec.fail_g4_capacity = True
+    runner = ColabRunner(worker_id=2, command_runner=rec, logs_dir=tmp_path / "logs")
+    line, tier = runner.ensure_session("g4_factory_w2", gpu="G4", allow_a100_fallback=True)
+    assert "A100" in line
+    assert tier == "A100"
+    assert any("--high-mem" in c for c in rec.calls if "new" in c)
+
+
+def test_drive_shim_blocks_mlbb_bbai_lab_and_never_calls_drivemount(tmp_path: Path) -> None:
+    rec = RecordingWslRunner()
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    with pytest.raises(ValueError, match="forbidden Drive"):
+        runner.install_headless_drive_shim("s1", drive_root_rel="mlbb-bbai-lab")
+    runner.install_headless_drive_shim("s1", drive_root_rel="ClipMaker_ML/m6_viral_scorer")
+    assert all("drivemount" not in c for c in rec.calls)
+
+
+def test_daemon_executes_recovers_from_404_stops_idle_and_respects_cu_cap(tmp_path: Path) -> None:
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    clock = FakeClock(start=100.0)
+    rec = RecordingWslRunner()
+    rec.exec_failures_remaining = 1
+
+    script = tmp_path / "train.ipynb"
+    script.write_text('{"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}', encoding="utf-8")
+    bundle = tmp_path / "bundle.zip"
+    bundle.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    out_dir = tmp_path / "outputs"
+
+    rec.download_payload_files = {"/content/drive/MyDrive/QuantBot_ML/exports/*.zip": ["/content/drive/MyDrive/QuantBot_ML/exports/out.zip"]}
+
+    db.enqueue_job(
+        name="job1",
+        project="QuantBot",
+        script_path=str(script),
+        priority=10,
+        gpu="G4",
+        upload_paths=[str(bundle)],
+        download_map={"/content/drive/MyDrive/QuantBot_ML/exports/*.zip": str(out_dir)},
+        env_vars={"COLAB_DRIVE_ROOT_REL": "QuantBot_ML"},
+    )
+
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    daemon = G4Daemon(
+        worker_id=1,
+        cu_cap=50.0,
+        idle_stop_min=5.0,
+        db=db,
+        runner=runner,
+        logs_dir=tmp_path / "logs",
+        clock=clock,
+        sleeper=lambda _s: None,
+    )
+
+    # First attempt hits simulated 404 -> stops VM and re-queues pending (retries=1)
+    assert daemon.step() == "worked"
+    j = db.get_job("job1")
+    assert j is not None and j.status == "pending" and j.retries == 1
+    assert not daemon.vm_active
+
+    # Second attempt succeeds cleanly and downloads output without modifying source script path
+    clock.advance(1800.0)
+    assert daemon.step() == "worked"
+    j = db.get_job("job1")
+    assert j is not None and j.status == "done"
+    assert (out_dir / "out.zip").is_file()
+    assert not (tmp_path / "train_output.ipynb").exists()
+
+    # Empty queue: wait < 5m stays idle without stopping yet, then >= 5m auto-stops VM
+    assert daemon.step() == "idle"
+    assert daemon.vm_active
+    clock.advance(301.0)
+    assert daemon.step() == "idle"
+    assert not daemon.vm_active
+
+    # Exceeding CU cap stops daemon immediately
+    db.record_session_cu(
+        session_name="g4_factory_w1",
+        worker_id=1,
+        gpu_type="G4",
+        started_at="2026-12-18T10:00:00Z",
+        stopped_at="2026-12-18T16:00:00Z",
+        estimated_cu=60.0,
+    )
+    assert daemon.step() == "capped"
+    assert daemon.stop_requested
+
+
+def test_data_feeder_dry_run_and_catalog_excludes_zindi_drivendata(tmp_path: Path) -> None:
+    catalog_entries = load_catalog(DEFAULT_CATALOG_PATH)
+    names_and_projects = " ".join(f"{e['name']} {e['project']} {e.get('notes','')}" for e in catalog_entries).lower()
+    assert "zindi" not in names_and_projects
+    assert "drivendata" not in names_and_projects
+    assert "telcoretrieve" not in names_and_projects
+    assert "wild features" not in names_and_projects
+
+    repo = tmp_path / "ClipMaker"
+    (repo / "ml" / "viral_scorer" / "colab").mkdir(parents=True)
+    script = repo / "ml" / "viral_scorer" / "colab" / "06_train_m6_viral_scorer.ipynb"
+    script.write_text("{}", encoding="utf-8")
+
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(
+        json.dumps(
+            {
+                "pipelines": [
+                    {
+                        "name": "clipmaker_test",
+                        "project": "ClipMaker",
+                        "priority": 10,
+                        "gpu": "G4",
+                        "cu_estimate": 100.0,
+                        "repo_candidates": [str(repo)],
+                        "python_exe": "python",
+                        "script_rel": "ml/viral_scorer/colab/06_train_m6_viral_scorer.ipynb",
+                        "bundle_glob": "dist/colab_bundles/clipmaker_m6_bundle_*.zip",
+                        "required_prep_files": ["data/ml/m6_viral_scorer/public_train.jsonl"],
+                        "prep_steps": [
+                            {"only_if_missing": "data/ml/m6_viral_scorer/public_train.jsonl", "cmd": ["{python}", "make_bundle.py"]},
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    prep_calls: list[list[str]] = []
+
+    def fake_prep(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        prep_calls.append(cmd)
+        (repo / "data" / "ml" / "m6_viral_scorer").mkdir(parents=True, exist_ok=True)
+        (repo / "data" / "ml" / "m6_viral_scorer" / "public_train.jsonl").write_text("{}\n", encoding="utf-8")
+        (repo / "dist" / "colab_bundles").mkdir(parents=True, exist_ok=True)
+        (repo / "dist" / "colab_bundles" / "clipmaker_m6_bundle_r1.zip").write_bytes(b"PK")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    dry = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=True, prep_runner=fake_prep)
+    assert len(dry) == 1 and dry[0].state == "needs_prep"
+    assert prep_calls == []
+
+    fed = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False, prep_runner=fake_prep)
+    assert len(fed) == 1 and fed[0].state == "enqueued"
+    assert len(prep_calls) == 1
+    assert db.get_job("clipmaker_test") is not None
+
+    repeat = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False, prep_runner=fake_prep)
+    assert repeat[0].state == "already_pending"

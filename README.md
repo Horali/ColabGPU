@@ -1,59 +1,51 @@
-# ColabGPU Bridge
+# ColabGPU
 
-Seamlessly connect your local development environment to a remote Google Colab GPU (T4 / A100) via Cloudflare Tunnel (`cloudflared`) and SSH.
+Headless 24/7 Google Colab `G4` / `A100` / `H100` autonomous GPU factory powered by `google-colab-cli` in WSL2 `Ubuntu`, plus the legacy `cloudflared` SSH bridge (`colab.ps1`).
 
-## Features
-- **GPU Remote Execution**: Run Python scripts, PyTorch/CUDA training, and bash commands directly on Colab from local terminal.
-- **Two-way File Transfer**: Push local datasets/scripts and pull model weights/checkpoints with one command.
-- **Interactive Shell**: Jump straight into a remote interactive Colab shell.
-- **Zero-Password SSH**: Authenticates cleanly via dedicated ed25519 SSH keys.
+## Headless 24/7 `G4` Factory (`g4.ps1`)
+
+### 1. One-Time Setup & Login
+```powershell
+# Re-install/verify google-colab-cli + PlaintextKeyring in WSL2 Ubuntu (already run once)
+wsl -d Ubuntu -- bash /mnt/c/Users/child/PROJECTS/ColabGPU/wsl/install_colab_cli.sh
+
+# Complete the one-time 10-second Google OAuth login (horalixscripts11@gmail.com)
+.\g4.ps1 auth
+```
+
+### 2. Inspect, Feed & Start 24/7 `G4` Workers
+```powershell
+# Preview permanent-value pipelines (ClipMaker M6, MetaculusBot, QuantBot, DataCrunch #2)
+.\g4.ps1 feed -DryRun
+
+# Prepare local bundles and enqueue ready jobs
+.\g4.ps1 feed
+
+# Start 1 (or 2) detached background G4 workers with 1,700 CU safety cap & 5-min idle auto-stop
+.\g4.ps1 start -Workers 1 -CuCap 1700
+
+# Check queue, CU burn, and active Colab sessions
+.\g4.ps1 status
+
+# Stop background daemons and terminate active Colab VMs immediately
+.\g4.ps1 stop
+```
+
+### 3. Enqueue Custom Jobs
+```powershell
+.\g4.ps1 enqueue --name my_job --project QuantBot --script C:\path\to\train.py --gpu G4 --upload C:\path\to\bundle.zip --download "/content/drive/MyDrive/QuantBot_ML/exports/*.zip=C:\Users\child\PROJECTS\ColabGPU\outputs\my_job"
+```
+
+### Hard Guards
+- **GPU Guard:** Immediately runs `colab stop` and aborts if Colab allocates `L4`, `T4`, or CPU. Only `G4` (`RTX PRO 6000 Blackwell`), `A100`, or `H100` are allowed.
+- **Zero Drive Mount:** Notebooks calling `google.colab.drive.mount` get a local `/content/drive/MyDrive` stub and pull/push via `colab upload` / `colab download`, never touching Google Drive (`mlbb-bbai-lab`).
+- **Zero Idle Burn:** Workers auto-stop VMs after `5` minutes of an empty queue or as soon as estimated CU reaches `--cu-cap` (`1700`).
 
 ---
 
-## Quick Setup
-
-### 1. In Google Colab
-Run this in a cell to start SSH and the Cloudflare tunnel:
-
-```python
-!pip install -q colab_ssh --upgrade
-!killall cloudflared 2>/dev/null || true
-!mkdir -p /root/.ssh /run/sshd
-!echo "<YOUR_LOCAL_PUBLIC_KEY>" > /root/.ssh/authorized_keys
-!chmod 600 /root/.ssh/authorized_keys
-!/usr/sbin/sshd -p 22
-
-from colab_ssh import launch_ssh_cloudflared
-launch_ssh_cloudflared(password="colab123")
-```
-
-### 2. On Your Local Machine (PowerShell)
-Set your current tunnel hostname:
+## Legacy SSH Bridge (`colab.ps1`)
+Kept intact as a manual interactive fallback via `cloudflared.exe` and `colab_key`.
 ```powershell
 .\colab.ps1 -SetHost <your-subdomain>.trycloudflare.com
-```
-
----
-
-## Usage
-
-### Run Commands on Colab GPU
-```powershell
 .\colab.ps1 nvidia-smi
-.\colab.ps1 python3 /content/check_gpu.py
-.\colab.ps1 pip install transformers accelerate
-```
-
-### Push / Pull Files
-```powershell
-# Upload local file to Colab /content/
-.\colab.ps1 -Push .\check_gpu.py
-
-# Download remote model/data from Colab to local folder
-.\colab.ps1 -Pull /content/checkpoint.pt
-```
-
-### Interactive Shell
-```powershell
-.\colab.ps1
 ```

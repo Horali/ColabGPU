@@ -1,0 +1,202 @@
+{
+  "pipelines": [
+    {
+      "name": "clipmaker_m6_wave1",
+      "project": "ClipMaker",
+      "priority": 10,
+      "gpu": "G4",
+      "max_hours": 10.0,
+      "cu_estimate": 120.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\.t3\\worktrees\\ClipMaker\\explore-m6-viral-clip-s-36469d1c2ab63dc4",
+        "C:\\Users\\child\\PROJECTS\\ClipMaker"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\ClipMaker\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/viral_scorer/colab/06_train_m6_viral_scorer.ipynb",
+      "drive_root_rel": "ClipMaker_ML/m6_viral_scorer",
+      "bundle_glob": "dist/colab_bundles/clipmaker_m6_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [
+        "data/ml/m6_viral_scorer/public_train.jsonl",
+        "data/ml/m6_viral_scorer/tier2_manifest_train_val.jsonl"
+      ],
+      "prep_steps": [
+        {
+          "only_if_missing": "data/ml/m6_viral_scorer/public_train.jsonl",
+          "cmd": [
+            "{python}",
+            "-m",
+            "ml.viral_scorer.harvest",
+            "public",
+            "--output-dir",
+            "data/ml/m6_viral_scorer"
+          ]
+        },
+        {
+          "always": true,
+          "cmd": [
+            "{python}",
+            "-m",
+            "ml.viral_scorer.colab.package_bundle",
+            "pack",
+            "--output-dir",
+            "dist/colab_bundles",
+            "--dataset-dir",
+            "data/ml/m6_viral_scorer",
+            "--version-tag",
+            "r1_g4"
+          ]
+        }
+      ],
+      "env_vars": {
+        "CLIPMAKER_M6_DRIVE_ROOT": "ClipMaker_ML/m6_viral_scorer",
+        "COLAB_DRIVE_ROOT_REL": "ClipMaker_ML/m6_viral_scorer"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/exports/*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\clipmaker_m6_wave1",
+        "/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/datasets/synthetic_scorecard_tier2.jsonl": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\clipmaker_m6_wave1"
+      },
+      "notes": "Trains Specialist M6 (Tier-2 extraction + Qwen-VL/32B synthetic scorecard factory + M6a/M6b/M6c ONNX)."
+    },
+    {
+      "name": "metaculus_v45_binary_ml",
+      "project": "MetaculusBot",
+      "priority": 15,
+      "gpu": "G4",
+      "max_hours": 8.0,
+      "cu_estimate": 160.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\.t3\\worktrees\\MetaculusBot\\explore-v45-binary-cali-a574b3743f5cb249",
+        "C:\\Users\\child\\PROJECTS\\MetaculusBot"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\MetaculusBot\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/colab/06_train_binary_specialist.ipynb",
+      "drive_root_rel": "MetaculusBot_ML/binary_specialist",
+      "bundle_glob": "dist/colab_bundles/metaculus_*binary*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "MetaculusBot_ML/binary_specialist"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/MetaculusBot_ML/binary_specialist/exports/*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_v45_binary_ml",
+        "/content/metaculus_work/models/binary_specialist/*": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_v45_binary_ml"
+      },
+      "notes": "Ready once Thread 1 packs dist/colab_bundles/metaculus_binary_*.zip with <=2025 causal binary data."
+    },
+    {
+      "name": "quantbot_r2_deeplob",
+      "project": "QuantBot",
+      "priority": 20,
+      "gpu": "G4",
+      "max_hours": 10.0,
+      "cu_estimate": 180.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\PROJECTS\\QuantBot"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\QuantBot\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/colab/02_train_deeplob_exec.ipynb",
+      "drive_root_rel": "QuantBot_ML",
+      "bundle_glob": "dist/colab_bundles/quantbot_deeplob_exec_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/QuantBot_ML/exports/quantbot_deeplob_exec_export_*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_deeplob"
+      },
+      "notes": "Round-2 ML-2 Cross-Exchange DeepLOB execution upgrade; pack bundle zip into dist/colab_bundles/ when ready."
+    },
+    {
+      "name": "quantbot_r2_meta_vol",
+      "project": "QuantBot",
+      "priority": 22,
+      "gpu": "G4",
+      "max_hours": 8.0,
+      "cu_estimate": 150.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\PROJECTS\\QuantBot"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\QuantBot\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/colab/01_train_crypto_meta_vol.ipynb",
+      "drive_root_rel": "QuantBot_ML",
+      "bundle_glob": "dist/colab_bundles/quantbot_meta_vol_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/QuantBot_ML/exports/*meta_vol*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_meta_vol"
+      },
+      "notes": "Round-2 ML-1 multi-seed crypto meta-vol ensemble; pack bundle zip into dist/colab_bundles/ when ready."
+    },
+    {
+      "name": "quantbot_r2_shock_nlp",
+      "project": "QuantBot",
+      "priority": 24,
+      "gpu": "G4",
+      "max_hours": 8.0,
+      "cu_estimate": 150.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\PROJECTS\\QuantBot"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\QuantBot\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/colab/04_train_shock_nlp.ipynb",
+      "drive_root_rel": "QuantBot_ML",
+      "bundle_glob": "dist/colab_bundles/quantbot_shock_nlp_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/QuantBot_ML/exports/*shock_nlp*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_shock_nlp"
+      },
+      "notes": "Round-2 ML-4 100k-headline shock NLP distillation; pack bundle zip into dist/colab_bundles/ when ready."
+    },
+    {
+      "name": "datacrunch2_ensemble",
+      "project": "CrunchDAO",
+      "priority": 30,
+      "gpu": "G4",
+      "max_hours": 8.0,
+      "cu_estimate": 180.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\PROJECTS\\CrunchDAO",
+        "C:\\Users\\child\\PROJECTS\\MLCompetitions"
+      ],
+      "python_exe": "",
+      "script_rel": "train_g4_ensemble.py",
+      "drive_root_rel": "CrunchDAO_ML/datacrunch2",
+      "bundle_glob": "dist/datacrunch2_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "CrunchDAO_ML/datacrunch2"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/CrunchDAO_ML/datacrunch2/exports/*": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\datacrunch2_ensemble"
+      },
+      "notes": "Weekly passive USDC track (180 CU cap); ready once CrunchDAO training script and dataset bundle are built."
+    }
+  ]
+}
