@@ -41,6 +41,7 @@ class RecordingWslRunner:
     def __init__(self, gpu_line: str = "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB") -> None:
         self.gpu_line = gpu_line
         self.calls: list[list[str]] = []
+        self.exec_contents: list[str] = []
         self.fail_g4_capacity = False
         self.exec_failures_remaining = 0
         self.status_alive = False
@@ -86,6 +87,7 @@ class RecordingWslRunner:
             f_idx = cmd.index("-f") + 1 if "-f" in cmd else -1
             target_win = wsl_to_win_path(cmd[f_idx]) if f_idx >= 0 else None
             content = target_win.read_text(encoding="utf-8") if target_win and target_win.exists() else ""
+            self.exec_contents.append(content)
 
             if "nvidia-smi" in content:
                 return CommandResult(0, self.gpu_line + "\n", "")
@@ -198,10 +200,24 @@ def test_g4_capacity_falls_back_to_a100(tmp_path: Path) -> None:
 def test_drive_shim_blocks_mlbb_bbai_lab_and_never_calls_drivemount(tmp_path: Path) -> None:
     rec = RecordingWslRunner()
     runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    assert runner.exec_idle_timeout_s == 0.0
     with pytest.raises(ValueError, match="forbidden Drive"):
         runner.install_headless_drive_shim("s1", drive_root_rel="mlbb-bbai-lab")
     runner.install_headless_drive_shim("s1", drive_root_rel="ClipMaker_ML/m6_viral_scorer")
     assert all("drivemount" not in c for c in rec.calls)
+    assert any("COLAB_GPU" in snippet for snippet in rec.exec_contents)
+
+
+def test_exec_job_passes_zero_idle_timeout_by_default(tmp_path: Path) -> None:
+    rec = RecordingWslRunner()
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    script = tmp_path / "job.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    runner.exec_job("s1", job_name="silent_long", script_path=script)
+    exec_calls = [c for c in rec.calls if "exec" in c]
+    assert len(exec_calls) == 1
+    cmd = exec_calls[0]
+    assert cmd[cmd.index("--timeout") + 1] == "0"
 
 
 def test_daemon_executes_recovers_from_404_stops_idle_and_respects_cu_cap(tmp_path: Path) -> None:

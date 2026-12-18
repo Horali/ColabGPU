@@ -237,7 +237,7 @@ class ColabRunner:
         worker_id: int = 1,
         command_runner: CommandRunner = default_wsl_runner,
         logs_dir: Path = DEFAULT_LOGS_DIR,
-        exec_idle_timeout_s: float = 1800.0,
+        exec_idle_timeout_s: float = 0.0,
     ) -> None:
         self.worker_id = int(worker_id)
         self._run = command_runner
@@ -393,6 +393,7 @@ class ColabRunner:
         rel_repr = repr(drive_root_rel or "")
         code = (
             "import os, pathlib, sys, types\n"
+            "os.environ.setdefault('COLAB_GPU', '1')\n"
             "base = pathlib.Path('/content/drive/MyDrive')\n"
             "base.mkdir(parents=True, exist_ok=True)\n"
             f"rel = {rel_repr}\n"

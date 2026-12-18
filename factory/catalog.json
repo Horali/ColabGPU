@@ -5,7 +5,7 @@
       "project": "ClipMaker",
       "priority": 10,
       "gpu": "G4",
-      "max_hours": 10.0,
+      "max_hours": 11.0,
       "cu_estimate": 120.0,
       "enabled": true,
       "repo_candidates": [
@@ -51,7 +51,9 @@
       ],
       "env_vars": {
         "CLIPMAKER_M6_DRIVE_ROOT": "ClipMaker_ML/m6_viral_scorer",
-        "COLAB_DRIVE_ROOT_REL": "ClipMaker_ML/m6_viral_scorer"
+        "COLAB_DRIVE_ROOT_REL": "ClipMaker_ML/m6_viral_scorer",
+        "COLAB_GPU": "1",
+        "M6_TIER2_MAX_CLIPS": "2500"
       },
       "pip_packages": [],
       "download_map": {
