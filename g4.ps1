@@ -19,7 +19,7 @@ param(
     [int]$Workers = 1,
     [double]$CuCap = 1700.0,
     [double]$IdleStopMin = 5.0,
-    [int]$MaxPackedJobs = 3,
+    [int]$MaxPackedJobs = 4,
     [int]$VramBudgetGb = 80,
     [switch]$NoFeedHook,
 

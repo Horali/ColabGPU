@@ -213,7 +213,7 @@
         "C:\\Users\\child\\PROJECTS\\CrunchDAO",
         "C:\\Users\\child\\PROJECTS\\MLCompetitions"
       ],
-      "python_exe": "",
+      "python_exe": "C:\\Users\\child\\PROJECTS\\CrunchDAO\\.venv\\Scripts\\python.exe",
       "script_rel": "train_g4_ensemble.py",
       "drive_root_rel": "CrunchDAO_ML/datacrunch2",
       "bundle_glob": "dist/datacrunch2_bundle_*.zip",

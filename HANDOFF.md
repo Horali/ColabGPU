@@ -6,18 +6,19 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 ## State (2026-12-19)
 - **WSL2 OAuth verified:** `horalixscripts11@gmail.com` (`~2,260 CU` balance, `Tunnel API: OK`, `google-colab-cli==0.8.1`, `PlaintextKeyring`).
 - **Single-Worker Multi-Job G4 Packer (`Worker 1`):**
-  - Default `.\g4.ps1 start` runs 1 worker (`--max-packed-jobs 3 --vram-budget-gb 80`) so compatible small jobs share one `G4` VM via isolated per-slot Jupyter kernels (`wsl/colab_adopt.py --clone-from`) instead of fighting Google's 1-heavy-GPU session cap (`Allocation refused` on Worker 2).
+  - Default `.\g4.ps1 start` runs 1 worker (`--max-packed-jobs 4 --vram-budget-gb 80`; live `PID 13276` uses `3` until restart) so compatible small jobs share one `G4` VM via isolated per-slot Jupyter kernels (`wsl/colab_adopt.py --clone-from`) instead of fighting Google's 1-heavy-GPU session cap (`Allocation refused` on Worker 2).
   - Packing uses `COLAB_PACK_GROUP` + `COLAB_VRAM_EST_GB` with `25s` Cell 1 stagger, per-slot cleanup without `colab stop`, single-VM CU billing, and `12 GB` VRAM headroom (`effective_budget = min(80, live_vram - 12)`).
   - **Chrome session adoption (`wsl/colab_adopt.py`):** Checks `GET /tun/m/assignments` (`0 CU`) to adopt live Chrome GPUs (`G4` `12.35 CU/hr`).
   - Anti-abuse `503` cooldown caps at `30m` (`5m -> 10m -> 20m -> 30m` via `--capacity-backoff-s 300 --max-capacity-backoff-s 1800`) without consuming job `retries`; regular `exec` script errors keep healthy VMs warm.
 - **Headless Background Agent Chrome:**
   - `chrome-devtools` MCP points to `C:\Users\child\.chrome-agent-profile\chrome-devtools-mcp.cmd` (`--userDataDir "C:\Users\child\.chrome-agent-profile" --headless --no-usage-statistics`): lazy launch, zero visible windows, zero Allow popups.
-- **5-Job Permanent-Value Queue (`~730` CU un-packed estimate, `pack_std_ml` saves ~3x):**
+- **6-Job Permanent-Value Queue (`~910` CU un-packed estimate, `pack_std_ml` saves ~3-4x):**
   1. `p=10` `clipmaker_m6_wave1` (`running` on live `G4`, `m6_omni_exclusive`, `75 GB`) — `Qwen/Qwen3-Omni-30B-A3B-Instruct`, `3,998` pure Tier-2 pairs, `8.5h` safe cutoff.
   2. `p=15` `metaculus_r2_baserate` (`pending`, `pack_std_ml`, `12 GB`) — `roberta-large` + 5-seed `bge-small`.
   3. `p=20` `quantbot_r2_deeplob` (`pending`, `pack_std_ml`, `10 GB`) — DeepLOB execution upgrade.
   4. `p=22` `quantbot_r2_shock_nlp` (`pending`, `pack_quantbot_t4`, `35 GB`, isolated `transformers<5.0`) — `Qwen2.5-14B` rubric.
   5. `p=24` `quantbot_r2_meta_vol` (`pending`, `pack_std_ml`, `8 GB`) — 120 Optuna trials.
+  6. `p=30` `datacrunch2_ensemble` (`pending`, `pack_std_ml`, `20 GB`) — 5-family ensemble (`Horali/CrunchDAO`).
 
 ## Check / Stop Commands & Logs
 - Status / Usage / Watch / Stop: `.\g4.ps1 status`, `.\g4.ps1 usage`, `.\g4.ps1 watch`, `.\g4.ps1 stop`

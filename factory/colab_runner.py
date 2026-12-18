@@ -623,7 +623,7 @@ class ColabRunner:
                 self._invoke(
                     ["upload", "-s", session, win_to_wsl_path(item), remote_target],
                     use_worker_config=True,
-                    timeout_s=600.0,
+                    timeout_s=1800.0,
                     check=True,
                 )
                 uploaded.append(remote_target)
