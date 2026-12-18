@@ -351,9 +351,9 @@ class ColabRunner:
 
         candidates: list[tuple[str, bool]] = [(target, False)]
         if target == "G4" and allow_a100_fallback:
-            candidates.extend([("A100", False), ("A100", True)])
+            candidates.extend([("A100", False), ("A100", True), ("H100", False)])
         elif target == "A100":
-            candidates.append(("A100", True))
+            candidates.extend([("A100", True), ("H100", False)])
 
         last_err: Exception | None = None
         for cand, high_mem in candidates:

@@ -219,6 +219,25 @@ def test_g4_and_standard_a100_capacity_falls_back_to_high_mem(tmp_path: Path) ->
     assert "--high-mem" in new_calls[2]
 
 
+def test_g4_and_a100_capacity_falls_back_to_h100(tmp_path: Path) -> None:
+    class OnlyH100Runner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new" and "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] != "H100":
+                self.calls.append(cmd)
+                return CommandResult(1, "", "503 Service Unavailable")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec = OnlyH100Runner(gpu_line="NVIDIA H100 80GB HBM3, 81559 MiB")
+    runner = ColabRunner(worker_id=2, command_runner=rec, logs_dir=tmp_path / "logs")
+    line, tier = runner.ensure_session("g4_factory_w2", gpu="G4", allow_a100_fallback=True)
+    assert "H100" in line and tier == "H100"
+    new_calls = [c for c in rec.calls if "new" in c]
+    assert len(new_calls) == 4
+    assert new_calls[3][new_calls[3].index("--gpu") + 1] == "H100"
+
+
 def test_all_capacity_exhausted_triggers_daemon_backoff_sleep(tmp_path: Path) -> None:
     class All503Runner(RecordingWslRunner):
         def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
@@ -248,7 +267,7 @@ def test_all_capacity_exhausted_triggers_daemon_backoff_sleep(tmp_path: Path) ->
     assert daemon.step() == "worked"
     assert sleeps == [120.0]
     j = db.get_job("cap_job")
-    assert j is not None and j.status == "pending" and j.retries == 1
+    assert j is not None and j.status == "pending" and j.retries == 0
 
 
 def test_g4_timeout_also_falls_back_to_a100(tmp_path: Path) -> None:

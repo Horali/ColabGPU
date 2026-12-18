@@ -301,6 +301,30 @@ class QueueDB:
                 conn.execute("ROLLBACK;")
                 raise
 
+    def requeue_without_retry_penalty(
+        self,
+        job_id: int,
+        *,
+        error: str,
+        log_path: str | None = None,
+    ) -> None:
+        """Return a job to ``pending`` after transient GPU capacity exhaustion without costing a retry."""
+        self.init_db()
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'pending',
+                    worker_id = NULL,
+                    last_error = ?,
+                    updated_at = ?,
+                    log_path = COALESCE(?, log_path)
+                WHERE id = ?
+                """,
+                (error[:2000], now, log_path, int(job_id)),
+            )
+
     def recover_orphaned_jobs(self, worker_id: int | None = None) -> int:
         """Return stale ``running`` jobs (optionally for one worker) back to ``pending``."""
         self.init_db()

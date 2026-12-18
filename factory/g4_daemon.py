@@ -34,7 +34,7 @@ class G4Daemon:
         cu_cap: float = DEFAULT_CU_CAP,
         idle_stop_min: float = 5.0,
         poll_seconds: float = 60.0,
-        capacity_backoff_s: float = 120.0,
+        capacity_backoff_s: float = 180.0,
         feed_hook: bool = False,
         db: QueueDB | None = None,
         runner: ColabRunner | None = None,
@@ -65,6 +65,7 @@ class G4Daemon:
         self.idle_since: float | None = None
         self.stop_requested = False
         self.auth_blocked = False
+        self._consecutive_capacity_waits = 0
 
     def _log(self, msg: str) -> None:
         line = f"[{utc_now_iso()}][w{self.worker_id}] {msg}"
@@ -114,6 +115,7 @@ class G4Daemon:
                 gpu=job.gpu,
                 allow_a100_fallback=True,
             )
+            self._consecutive_capacity_waits = 0
             self.vm_active = True
             self.active_gpu_tier = gpu_tier
             t_start = self._clock()
@@ -176,11 +178,18 @@ class G4Daemon:
             self._log(f"MISSING FILE -> job '{job.name}' failed: {exc}")
         except ColabCapacityError as exc:
             self._teardown_vm("capacity_backoff")
-            status = self.db.mark_failed_or_retry(job.id, error=str(exc), retryable=True, log_path=str(job_log))
-            self._log(
-                f"CAPACITY/503 BACKOFF ({self.capacity_backoff_seconds:.0f}s) -> job '{job.name}' marked {status}: {exc}"
+            self.db.requeue_without_retry_penalty(job.id, error=str(exc), log_path=str(job_log))
+            wait_s = (
+                min(300.0, self.capacity_backoff_seconds + 60.0 * self._consecutive_capacity_waits)
+                if self.capacity_backoff_seconds > 0
+                else 0.0
             )
-            self._sleep(self.capacity_backoff_seconds)
+            self._consecutive_capacity_waits += 1
+            self._log(
+                f"CAPACITY/503 BACKOFF ({wait_s:.0f}s, wait #{self._consecutive_capacity_waits}, retries unchanged) "
+                f"-> job '{job.name}' returned to pending: {exc}"
+            )
+            self._sleep(wait_s)
         except (ColabSessionLostError, ColabRunnerError, Exception) as exc:
             if t_start is not None:
                 elapsed_s = max(0.0, self._clock() - t_start)
