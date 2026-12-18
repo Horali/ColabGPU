@@ -195,7 +195,7 @@ class G4Daemon:
                 f"-> job '{job.name}' returned to pending: {exc}"
             )
             self._sleep(wait_s)
-        except (ColabSessionLostError, ColabRunnerError, Exception) as exc:
+        except ColabSessionLostError as exc:
             if t_start is not None:
                 elapsed_s = max(0.0, self._clock() - t_start)
                 cu_burn = estimate_cu_burn(self.active_gpu_tier, elapsed_s)
@@ -209,9 +209,25 @@ class G4Daemon:
                         estimated_cu=cu_burn,
                         job_name=job.name,
                     )
-            self._teardown_vm("job_error_recovery")
+            self._teardown_vm("session_lost_recovery")
             status = self.db.mark_failed_or_retry(job.id, error=str(exc), retryable=True, log_path=str(job_log))
-            self._log(f"Job '{job.name}' error -> {status}: {exc}")
+            self._log(f"Job '{job.name}' session lost -> {status}: {exc}")
+        except (ColabRunnerError, Exception) as exc:
+            if t_start is not None:
+                elapsed_s = max(0.0, self._clock() - t_start)
+                cu_burn = estimate_cu_burn(self.active_gpu_tier, elapsed_s)
+                if cu_burn > 0:
+                    self.db.record_session_cu(
+                        session_name=self.session_name,
+                        worker_id=self.worker_id,
+                        gpu_type=self.active_gpu_tier,
+                        started_at=started_iso,
+                        stopped_at=None,
+                        estimated_cu=cu_burn,
+                        job_name=job.name,
+                    )
+            status = self.db.mark_failed_or_retry(job.id, error=str(exc), retryable=True, log_path=str(job_log))
+            self._log(f"Job '{job.name}' error -> {status} (keeping live VM warm): {exc}")
 
     def step(self) -> str:
         """Run one scheduler tick. Returns ``'capped'``, ``'worked'``, or ``'idle'``."""

@@ -664,3 +664,30 @@ def test_adopt_live_chrome_session_and_safe_low_vram_unregister(tmp_path: Path) 
     assert any("--unregister" in c for c in rec2.calls)
     assert not any("stop" in c for c in rec2.calls)
     assert any("new" in c for c in rec2.calls)
+
+
+def test_daemon_keeps_live_vm_warm_on_script_error(tmp_path: Path) -> None:
+    class ScriptErrorRunner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "exec":
+                res = super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+                if "nvidia-smi" in self.exec_contents[-1] or "google.colab.drive" in self.exec_contents[-1]:
+                    return res
+                return CommandResult(1, "", "AssertionError: Dataset SHA-256 check FAILED")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    db = QueueDB(tmp_path / "warm.sqlite3")
+    script = tmp_path / "train.ipynb"
+    script.write_text('{"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}', encoding="utf-8")
+    db.enqueue_job(name="warm_job", project="ClipMaker", script_path=str(script), gpu="G4")
+
+    rec = ScriptErrorRunner()
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    daemon = G4Daemon(worker_id=1, db=db, runner=runner, logs_dir=tmp_path / "logs", sleeper=lambda _s: None)
+    assert daemon.step() == "worked"
+    assert daemon.vm_active is True
+    assert not any("stop" in c for c in rec.calls)
+    j = db.get_job("warm_job")
+    assert j is not None and j.status == "pending" and j.retries == 1

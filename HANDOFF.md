@@ -28,6 +28,7 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 ## Decisions and lessons
 - Chrome often provisions `G4` during regional CLI `POST /tun/m/assign` `503` waves (`google-colab-cli` Issue #273); `colab_adopt.py` adopts Chrome's live assignment via `GET /tun/m/assignments` safely without conflicting between Worker 1 and Worker 2 (`--peer-config`).
 - `clipmaker_m6_wave1` uses native video+audio `Qwen/Qwen3-Omni-30B-A3B-Instruct` strictly on `80 GB+` GPUs (`COLAB_MIN_VRAM_GB=75`, `M6_ALLOW_40GB_OMNI_FALLBACK=0`, zero `Qwen2.5` downgrade), grading live `.mp4` clips up to `M6_TIER2_MAX_HOURS=8.5` before immediate deletion.
+- Regular notebook/script `exec` errors keep healthy live GPU VMs warm instead of terminating them; only true `404`/`ColabSessionLostError` tears down the VM.
 
 ## Active tasks
 - None.
