@@ -156,9 +156,10 @@
       "env_vars": {
         "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
         "COLAB_GPU": "1",
-        "COLAB_PACK_GROUP": "pack_quantbot_t4",
+        "COLAB_PACK_GROUP": "pack_shock_dc2",
         "COLAB_VRAM_EST_GB": "35",
         "ENABLE_QWEN_RUBRIC": "1",
+        "QWEN_BATCH_SIZE": "64",
         "QWEN_RUBRIC_MODEL": "Qwen/Qwen2.5-14B-Instruct",
         "QWEN_MAX_SAMPLES": "6000",
         "SHOCK_TEACHER_EPOCHS": "5",
@@ -222,7 +223,7 @@
       "prep_steps": [],
       "env_vars": {
         "COLAB_DRIVE_ROOT_REL": "CrunchDAO_ML/datacrunch2",
-        "COLAB_PACK_GROUP": "pack_std_ml",
+        "COLAB_PACK_GROUP": "pack_shock_dc2",
         "COLAB_VRAM_EST_GB": "20"
       },
       "pip_packages": [],
