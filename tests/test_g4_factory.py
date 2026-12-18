@@ -846,3 +846,97 @@ def test_daemon_packs_compatible_jobs_on_single_vm_with_single_cu_charge(tmp_pat
     assert len(ledger) == 1
     assert "meta_p1" in ledger[0]["job_name"] and "deeplob_p2" in ledger[0]["job_name"] and "fail_p3" in ledger[0]["job_name"]
     assert db.total_cu_used() == pytest.approx(float(ledger[0]["estimated_cu"]))
+
+
+def test_watchdog_ok_stall_and_summary(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+    from factory.watchdog import format_summary, run_check
+
+    db = QueueDB(tmp_path / "wd.sqlite3")
+    db.enqueue_job(name="clipmaker_m6_wave1", project="ClipMaker", script_path="m6.ipynb", gpu="G4")
+    job = db.claim_next_job(1)
+    assert job is not None
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    log_path = logs_dir / "watchdog.log"
+    state_path = tmp_path / "watchdog_state.json"
+    pid_file = tmp_path / "worker_1.pid"
+    pid_file.write_text("12345\n", encoding="utf-8")
+
+    job_log = logs_dir / "job_clipmaker_m6_wave1.log"
+    # Prepend an old traceback before [colab] Parsing notebook to prove only current run is inspected,
+    # and include expected YouTube DL WARN in the current run.
+    job_log.write_text(
+        "Traceback (most recent call last): old error\n"
+        "[colab] Parsing notebook 'm6.ipynb'...\n"
+        "[colab] Executing cell 3/7...\n"
+        "[Tier-2 DL WARN] clip=ytshort:abc rc=1: bot check\n",
+        encoding="utf-8",
+    )
+
+    t0 = datetime(2026, 12, 19, 1, 0)
+    tick = {"i": 0}
+    syn_counts = [10, 45, 45, 45]
+
+    def now_fn() -> datetime:
+        return t0 + timedelta(minutes=5 * tick["i"])
+
+    def remote_probe(_job_name: str) -> dict[str, Any]:
+        return {
+            "endpoint": "gpu-g4-live",
+            "gpu_util_pct": 70.0,
+            "vram_used_mib": 70000.0,
+            "vram_total_mib": 97887.0,
+            "power_w": 200.0,
+            "syn_lines": syn_counts[tick["i"]],
+            "ext_lines": syn_counts[tick["i"]] + 1,
+        }
+
+    def usage_probe() -> dict[str, Any]:
+        return {"balance": 2250.0, "rate": 12.35, "active_assignments": 1}
+
+    # Check 0 & 1: syn_lines increases 10 -> 45, expected DL WARN ignored -> OK
+    for i in (0, 1):
+        tick["i"] = i
+        res = run_check(
+            db=db,
+            pid_file=pid_file,
+            logs_dir=logs_dir,
+            log_path=log_path,
+            state_path=state_path,
+            now_fn=now_fn,
+            pid_alive_fn=lambda _p: True,
+            usage_probe_fn=usage_probe,
+            remote_probe_fn=remote_probe,
+        )
+        assert res["ok"] is True, res
+
+    # Check 2: 1st flat count (stalls=1), still OK; Check 3: 2nd flat count -> BAD STALLED
+    tick["i"] = 2
+    r2 = run_check(
+        db=db, pid_file=pid_file, logs_dir=logs_dir, log_path=log_path, state_path=state_path,
+        now_fn=now_fn, pid_alive_fn=lambda _p: True, usage_probe_fn=usage_probe, remote_probe_fn=remote_probe,
+    )
+    assert r2["ok"] is True and r2["consecutive_stalls"] == 1
+    tick["i"] = 3
+    r3 = run_check(
+        db=db, pid_file=pid_file, logs_dir=logs_dir, log_path=log_path, state_path=state_path,
+        now_fn=now_fn, pid_alive_fn=lambda _p: True, usage_probe_fn=usage_probe, remote_probe_fn=remote_probe,
+    )
+    assert r3["ok"] is False and "STALLED" in r3["reasons"]
+
+    # Append a fatal Omni warning -> triggers BAD LOG:[Tier-2 Omni WARN]
+    with job_log.open("a", encoding="utf-8") as fh:
+        fh.write("[Tier-2 Omni WARN] clip=tw1: OOM\n")
+    syn_counts.append(46)
+    tick["i"] = 4
+    r4 = run_check(
+        db=db, pid_file=pid_file, logs_dir=logs_dir, log_path=log_path, state_path=state_path,
+        now_fn=now_fn, pid_alive_fn=lambda _p: True, usage_probe_fn=usage_probe, remote_probe_fn=remote_probe,
+    )
+    assert r4["ok"] is False and "LOG:[Tier-2 Omni WARN]" in r4["reasons"]
+
+    summary = format_summary(log_path, since="01:00", now_fn=lambda: datetime(2026, 12, 19, 1, 22))
+    assert "Checks: 5" in summary and "BAD=2" in summary
+    assert len(summary.splitlines()) <= 15

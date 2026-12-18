@@ -20,8 +20,9 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
   5. `p=24` `quantbot_r2_meta_vol` (`pending`, `pack_std_ml`, `8 GB`) — 120 Optuna trials.
 
 ## Check / Stop Commands & Logs
-- Status / Usage / Stop: `.\g4.ps1 status`, `.\g4.ps1 usage`, `.\g4.ps1 stop`
-- Logs: `logs\daemon_w1.log`, `logs\job_<name>.log`
+- Status / Usage / Watch / Stop: `.\g4.ps1 status`, `.\g4.ps1 usage`, `.\g4.ps1 watch`, `.\g4.ps1 stop`
+- Watchdog: Scheduled Task `ColabGPU-G4-Watchdog` runs `pythonw -m factory.watchdog --check` every 5 min (0 AI tokens, reuses 1 `0 MiB` `watchdog_ro` kernel) and appends to `logs\watchdog.log`.
+- Logs: `logs\daemon_w1.log`, `logs\job_<name>.log`, `logs\watchdog.log`
 
 ## Next steps
 1. Let live `Worker 1` finish `clipmaker_m6_wave1`, then restart `Worker 1` once if needed so `--max-packed-jobs 3 --vram-budget-gb 80` activates for `pack_std_ml` batching (`metaculus_r2_baserate` + `quantbot_r2_deeplob` + `quantbot_r2_meta_vol`).

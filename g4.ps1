@@ -7,11 +7,12 @@
     .\g4.ps1 feed
     .\g4.ps1 start -Workers 1 -CuCap 1700
     .\g4.ps1 status
+    .\g4.ps1 watch
     .\g4.ps1 stop
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("auth", "whoami", "usage", "status", "enqueue", "cancel", "feed", "start", "stop")]
+    [ValidateSet("auth", "whoami", "usage", "status", "watch", "enqueue", "cancel", "feed", "start", "stop")]
     [string]$Action = "status",
 
     [switch]$DryRun,
@@ -66,6 +67,18 @@ switch ($Action) {
 
     "usage" {
         $rc = Invoke-FactoryPy @("-m", "factory.cli", "probe", "usage")
+        exit $rc
+    }
+
+    "watch" {
+        $pyArgs = if ($ExtraArgs -and ($ExtraArgs -contains "--check")) {
+            @("-m", "factory.watchdog") + $ExtraArgs
+        } elseif ($ExtraArgs) {
+            @("-m", "factory.watchdog", "--summary") + $ExtraArgs
+        } else {
+            @("-m", "factory.watchdog", "--summary")
+        }
+        $rc = Invoke-FactoryPy $pyArgs
         exit $rc
     }
 
