@@ -270,6 +270,35 @@ def test_all_capacity_exhausted_triggers_daemon_backoff_sleep(tmp_path: Path) ->
     assert j is not None and j.status == "pending" and j.retries == 0
 
 
+def test_capacity_backoff_escalates_and_caps_at_15m(tmp_path: Path) -> None:
+    class All503Runner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new":
+                self.calls.append(cmd)
+                return CommandResult(1, "", "503 Service Unavailable")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    runner = ColabRunner(worker_id=1, command_runner=All503Runner(), logs_dir=tmp_path / "logs")
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    db.enqueue_job(name="cap_job_15m", project="ClipMaker", script_path=str(tmp_path / "s.py"), gpu="G4")
+    sleeps: list[float] = []
+    daemon = G4Daemon(
+        worker_id=1,
+        capacity_backoff_s=180.0,
+        db=db,
+        runner=runner,
+        logs_dir=tmp_path / "logs",
+        sleeper=sleeps.append,
+    )
+    for _ in range(5):
+        assert daemon.step() == "worked"
+    assert sleeps == [180.0, 360.0, 720.0, 900.0, 900.0]
+    j = db.get_job("cap_job_15m")
+    assert j is not None and j.status == "pending" and j.retries == 0
+
+
 def test_g4_timeout_also_falls_back_to_a100(tmp_path: Path) -> None:
     class TimeoutG4Runner(RecordingWslRunner):
         def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:

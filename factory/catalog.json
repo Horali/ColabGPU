@@ -63,33 +63,38 @@
       "notes": "Trains Specialist M6 (Tier-2 extraction + Qwen-VL/32B synthetic scorecard factory + M6a/M6b/M6c ONNX)."
     },
     {
-      "name": "metaculus_v45_binary_ml",
+      "name": "metaculus_r2_baserate",
       "project": "MetaculusBot",
       "priority": 15,
       "gpu": "G4",
       "max_hours": 8.0,
-      "cu_estimate": 160.0,
+      "cu_estimate": 110.0,
       "enabled": true,
       "repo_candidates": [
-        "C:\\Users\\child\\.t3\\worktrees\\MetaculusBot\\explore-v45-binary-cali-a574b3743f5cb249",
         "C:\\Users\\child\\PROJECTS\\MetaculusBot"
       ],
       "python_exe": "C:\\Users\\child\\PROJECTS\\MetaculusBot\\.venv\\Scripts\\python.exe",
-      "script_rel": "ml/colab/06_train_binary_specialist.ipynb",
-      "drive_root_rel": "MetaculusBot_ML/binary_specialist",
-      "bundle_glob": "dist/colab_bundles/metaculus_*binary*.zip",
+      "script_rel": "ml/colab/05_train_baserate_specialist.ipynb",
+      "drive_root_rel": "MetaculusBot_ML",
+      "bundle_glob": "dist/colab_bundles/metaculus_ml_bundle_*r2baserate*.zip",
       "allow_dryrun_bundle": false,
       "required_prep_files": [],
       "prep_steps": [],
       "env_vars": {
-        "COLAB_DRIVE_ROOT_REL": "MetaculusBot_ML/binary_specialist"
+        "COLAB_DRIVE_ROOT_REL": "MetaculusBot_ML",
+        "METACULUS_DRIVE_ROOT": "MetaculusBot_ML",
+        "COLAB_GPU": "1",
+        "BASERATE_TEACHER_BACKBONE": "roberta-large",
+        "BASERATE_DISTILL_TEACHERS": "1",
+        "BASERATE_EPOCHS": "6",
+        "BASERATE_TEACHER_EPOCHS": "3",
+        "BASERATE_SEEDS": "42,1337,2026,777,999"
       },
       "pip_packages": [],
       "download_map": {
-        "/content/drive/MyDrive/MetaculusBot_ML/binary_specialist/exports/*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_v45_binary_ml",
-        "/content/metaculus_work/models/binary_specialist/*": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_v45_binary_ml"
+        "/content/drive/MyDrive/MetaculusBot_ML/exports/05_baserate_export_*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_r2_baserate"
       },
-      "notes": "Ready once Thread 1 packs dist/colab_bundles/metaculus_binary_*.zip with <=2025 causal binary data."
+      "notes": "Round-2 roberta-large teacher + 5-seed bge-small base-rate distillation on 50k+ resolved binary questions."
     },
     {
       "name": "quantbot_r2_deeplob",
@@ -110,7 +115,8 @@
       "required_prep_files": [],
       "prep_steps": [],
       "env_vars": {
-        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
+        "COLAB_GPU": "1"
       },
       "pip_packages": [],
       "download_map": {
@@ -119,36 +125,9 @@
       "notes": "Round-2 ML-2 Cross-Exchange DeepLOB execution upgrade; pack bundle zip into dist/colab_bundles/ when ready."
     },
     {
-      "name": "quantbot_r2_meta_vol",
-      "project": "QuantBot",
-      "priority": 22,
-      "gpu": "G4",
-      "max_hours": 8.0,
-      "cu_estimate": 150.0,
-      "enabled": true,
-      "repo_candidates": [
-        "C:\\Users\\child\\PROJECTS\\QuantBot"
-      ],
-      "python_exe": "C:\\Users\\child\\PROJECTS\\QuantBot\\.venv\\Scripts\\python.exe",
-      "script_rel": "ml/colab/01_train_crypto_meta_vol.ipynb",
-      "drive_root_rel": "QuantBot_ML",
-      "bundle_glob": "dist/colab_bundles/quantbot_meta_vol_bundle_*.zip",
-      "allow_dryrun_bundle": false,
-      "required_prep_files": [],
-      "prep_steps": [],
-      "env_vars": {
-        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
-      },
-      "pip_packages": [],
-      "download_map": {
-        "/content/drive/MyDrive/QuantBot_ML/exports/*meta_vol*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_meta_vol"
-      },
-      "notes": "Round-2 ML-1 multi-seed crypto meta-vol ensemble; pack bundle zip into dist/colab_bundles/ when ready."
-    },
-    {
       "name": "quantbot_r2_shock_nlp",
       "project": "QuantBot",
-      "priority": 24,
+      "priority": 22,
       "gpu": "G4",
       "max_hours": 8.0,
       "cu_estimate": 150.0,
@@ -164,13 +143,48 @@
       "required_prep_files": [],
       "prep_steps": [],
       "env_vars": {
-        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML"
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
+        "COLAB_GPU": "1",
+        "ENABLE_QWEN_RUBRIC": "1",
+        "QWEN_RUBRIC_MODEL": "Qwen/Qwen2.5-14B-Instruct",
+        "QWEN_MAX_SAMPLES": "6000",
+        "SHOCK_TEACHER_EPOCHS": "5",
+        "SHOCK_STUDENT_EPOCHS": "8"
       },
       "pip_packages": [],
       "download_map": {
         "/content/drive/MyDrive/QuantBot_ML/exports/*shock_nlp*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_shock_nlp"
       },
-      "notes": "Round-2 ML-4 100k-headline shock NLP distillation; pack bundle zip into dist/colab_bundles/ when ready."
+      "notes": "Round-2 ML-4 100k-headline shock NLP distillation with Qwen2.5-14B rubric soft labels."
+    },
+    {
+      "name": "quantbot_r2_meta_vol",
+      "project": "QuantBot",
+      "priority": 24,
+      "gpu": "G4",
+      "max_hours": 8.0,
+      "cu_estimate": 150.0,
+      "enabled": true,
+      "repo_candidates": [
+        "C:\\Users\\child\\PROJECTS\\QuantBot"
+      ],
+      "python_exe": "C:\\Users\\child\\PROJECTS\\QuantBot\\.venv\\Scripts\\python.exe",
+      "script_rel": "ml/colab/01_train_crypto_meta_vol.ipynb",
+      "drive_root_rel": "QuantBot_ML",
+      "bundle_glob": "dist/colab_bundles/quantbot_meta_vol_bundle_*.zip",
+      "allow_dryrun_bundle": false,
+      "required_prep_files": [],
+      "prep_steps": [],
+      "env_vars": {
+        "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
+        "COLAB_GPU": "1",
+        "META_VOL_OPTUNA_TRIALS": "120"
+      },
+      "pip_packages": [],
+      "download_map": {
+        "/content/drive/MyDrive/QuantBot_ML/exports/quantbot_meta_vol_export_*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\quantbot_r2_meta_vol"
+      },
+      "notes": "Round-2 ML-1 multi-seed crypto meta-vol ensemble with 120 Optuna trials."
     },
     {
       "name": "datacrunch2_ensemble",

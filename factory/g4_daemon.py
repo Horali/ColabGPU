@@ -180,7 +180,7 @@ class G4Daemon:
             self._teardown_vm("capacity_backoff")
             self.db.requeue_without_retry_penalty(job.id, error=str(exc), log_path=str(job_log))
             wait_s = (
-                min(300.0, self.capacity_backoff_seconds + 60.0 * self._consecutive_capacity_waits)
+                min(900.0, self.capacity_backoff_seconds * (2 ** min(self._consecutive_capacity_waits, 3)))
                 if self.capacity_backoff_seconds > 0
                 else 0.0
             )
