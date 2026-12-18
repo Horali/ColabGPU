@@ -147,10 +147,10 @@ switch ($Action) {
             }
             $argStr = ($argList -join " ")
             $taskName = "ColabGPU-G4-Worker$w"
-            $action = New-ScheduledTaskAction -Execute $PythonWExe -Argument $argStr -WorkingDirectory $Root
-            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
-            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-            Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Principal $principal -Force | Out-Null
+            $taskAction = New-ScheduledTaskAction -Execute $PythonWExe -Argument $argStr -WorkingDirectory $Root
+            $taskSettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
+            $taskPrincipal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $taskName -Action $taskAction -Settings $taskSettings -Principal $taskPrincipal -Force | Out-Null
             Start-ScheduledTask -TaskName $taskName
 
             $livePid = $null
