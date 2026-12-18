@@ -175,6 +175,7 @@ def default_wsl_runner(
     full_cmd = ["wsl.exe", "-d", WSL_DISTRO, "--", "bash", "-c", bash_cmd]
 
     if log_file is None:
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             proc = subprocess.run(
                 full_cmd,
@@ -184,6 +185,7 @@ def default_wsl_runner(
                 errors="replace",
                 timeout=timeout_s,
                 stdin=subprocess.DEVNULL,
+                creationflags=no_window,
             )
             return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
         except subprocess.TimeoutExpired as exc:
@@ -193,6 +195,7 @@ def default_wsl_runner(
 
     log_file.parent.mkdir(parents=True, exist_ok=True)
     stdout_chunks: list[str] = []
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         full_cmd,
         stdout=subprocess.PIPE,
@@ -202,6 +205,7 @@ def default_wsl_runner(
         encoding="utf-8",
         errors="replace",
         bufsize=1,
+        creationflags=no_window,
     )
     deadline = (time.monotonic() + timeout_s) if timeout_s else None
     try:

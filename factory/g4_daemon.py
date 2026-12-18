@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import sys
 import time
@@ -37,6 +38,7 @@ class G4Daemon:
         runner: ColabRunner | None = None,
         catalog_path: str | Path = DEFAULT_CATALOG_PATH,
         logs_dir: Path = DEFAULT_LOGS_DIR,
+        pid_file: Path | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -47,6 +49,7 @@ class G4Daemon:
         self.feed_hook = bool(feed_hook)
         self.db = db or QueueDB(DEFAULT_DB_PATH)
         self.logs_dir = Path(logs_dir)
+        self.pid_file = Path(pid_file) if pid_file is not None else (self.db.db_path.parent / f"worker_{self.worker_id}.pid")
         self.runner = runner or ColabRunner(worker_id=self.worker_id, logs_dir=self.logs_dir)
         self.catalog_path = Path(catalog_path)
         self._clock = clock
@@ -65,7 +68,11 @@ class G4Daemon:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         with self.daemon_log.open("a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-        print(line, flush=True)
+        if sys.stdout is not None:
+            try:
+                print(line, flush=True)
+            except OSError:
+                pass
 
     def _teardown_vm(self, reason: str) -> None:
         if self.vm_active:
@@ -209,6 +216,12 @@ class G4Daemon:
     def run_forever(self, *, once: bool = False) -> int:
         """Run daemon loop until stopped, CU-capped, or ``once=True`` finishes."""
         self.db.init_db()
+        pid_str = str(os.getpid())
+        self.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        self.pid_file.write_text(pid_str + "\n", encoding="utf-8")
+        self._log(
+            f"Daemon worker {self.worker_id} started (pid={pid_str}, cu_cap={self.cu_cap:.1f}, feed_hook={self.feed_hook})"
+        )
         recovered = self.db.recover_orphaned_jobs(self.worker_id)
         if recovered:
             self._log(f"Recovered {recovered} orphaned running job(s) back to pending.")
@@ -231,6 +244,11 @@ class G4Daemon:
                     self._sleep(self.poll_seconds)
         finally:
             self._teardown_vm("daemon_exit")
+            try:
+                if self.pid_file.is_file() and self.pid_file.read_text(encoding="utf-8").strip() == pid_str:
+                    self.pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         return 2 if self.auth_blocked else 0
 

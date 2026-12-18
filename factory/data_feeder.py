@@ -67,7 +67,6 @@ def _run_prep_steps(
     if not Path(py_exe).exists():
         py_exe = sys.executable
 
-    runner = prep_runner or subprocess.run
     for step in entry.get("prep_steps", ()):
         only_missing = step.get("only_if_missing")
         if only_missing and (repo_root / str(only_missing)).exists():
@@ -75,7 +74,17 @@ def _run_prep_steps(
         cmd = [str(part).replace("{python}", py_exe) for part in step.get("cmd", ())]
         if not cmd:
             continue
-        res = runner(cmd, cwd=str(repo_root), capture_output=True, text=True, check=False)
+        if prep_runner is None:
+            res = subprocess.run(
+                cmd,
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            res = prep_runner(cmd, cwd=str(repo_root), capture_output=True, text=True, check=False)
         if res.returncode != 0:
             tail = (res.stderr or res.stdout or "").strip()[-400:]
             return False, f"prep command failed ({' '.join(cmd)}): {tail}"

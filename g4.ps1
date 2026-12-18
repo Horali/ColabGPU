@@ -29,6 +29,10 @@ $Root = $PSScriptRoot
 $QueueDir = Join-Path $Root "queue"
 $LogsDir = Join-Path $Root "logs"
 $PythonExe = (Get-Command python).Source
+$PythonWExe = Join-Path (Split-Path $PythonExe -Parent) "pythonw.exe"
+if (-not (Test-Path $PythonWExe)) {
+    $PythonWExe = $PythonExe
+}
 $WslEnv = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env.sh"
 
 New-Item -ItemType Directory -Path $QueueDir -Force | Out-Null
@@ -70,13 +74,20 @@ switch ($Action) {
         Write-Host "`nWorkers:" -ForegroundColor Cyan
         $pidFiles = Get-ChildItem $QueueDir -Filter "worker_*.pid" -ErrorAction SilentlyContinue
         if (-not $pidFiles) {
-            Write-Host "  (no background daemons registered)"
+            Write-Host "  (no background PID files registered)"
         } else {
             foreach ($pf in $pidFiles) {
                 $pidVal = (Get-Content $pf.FullName -Raw).Trim()
-                $proc = Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue
+                $proc = if ($pidVal) { Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue } else { $null }
                 $state = if ($proc) { "RUNNING (PID $pidVal)" } else { "STOPPED (stale PID $pidVal)" }
                 Write-Host "  - $($pf.BaseName): $state"
+            }
+        }
+        foreach ($tw in 1, 2) {
+            $taskName = "ColabGPU-G4-Worker$tw"
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($task) {
+                Write-Host "  - Task ${taskName}: $($task.State)"
             }
         }
 
@@ -123,6 +134,7 @@ switch ($Action) {
                     Write-Host "Worker $w is already running (PID $oldPid)." -ForegroundColor Yellow
                     continue
                 }
+                Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
             }
             $argList = @(
                 "-m", "factory.g4_daemon",
@@ -133,17 +145,43 @@ switch ($Action) {
             if (-not $NoFeedHook) {
                 $argList += "--feed-hook"
             }
-            $outLog = Join-Path $LogsDir "daemon_w$w.stdout.log"
-            $errLog = Join-Path $LogsDir "daemon_w$w.stderr.log"
-            $proc = Start-Process -FilePath $PythonExe -ArgumentList $argList -WorkingDirectory $Root `
-                -WindowStyle Hidden -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
-            Set-Content -Path $pidFile -Value $proc.Id
-            Write-Host "Started G4 daemon worker $w (PID $($proc.Id)) -> log: $LogsDir\daemon_w$w.log" -ForegroundColor Green
+            $argStr = ($argList -join " ")
+            $taskName = "ColabGPU-G4-Worker$w"
+            $action = New-ScheduledTaskAction -Execute $PythonWExe -Argument $argStr -WorkingDirectory $Root
+            $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+            Register-ScheduledTask -TaskName $taskName -Action $action -Settings $settings -Principal $principal -Force | Out-Null
+            Start-ScheduledTask -TaskName $taskName
+
+            $livePid = $null
+            for ($i = 0; $i -lt 10; $i++) {
+                Start-Sleep -Milliseconds 500
+                if (Test-Path $pidFile) {
+                    $cand = (Get-Content $pidFile -Raw).Trim()
+                    if ($cand -and (Get-Process -Id ([int]$cand) -ErrorAction SilentlyContinue)) {
+                        $livePid = $cand
+                        break
+                    }
+                }
+            }
+            if ($livePid) {
+                Write-Host "Started G4 daemon worker $w via Scheduled Task '$taskName' (PID $livePid) -> log: $LogsDir\daemon_w$w.log" -ForegroundColor Green
+            } else {
+                Write-Warning "Started Scheduled Task '$taskName', but PID did not appear in $pidFile within 5s. Check $LogsDir\daemon_w$w.log."
+            }
         }
         exit 0
     }
 
     "stop" {
+        foreach ($tw in 1, 2) {
+            $taskName = "ColabGPU-G4-Worker$tw"
+            $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($task -and $task.State -eq "Running") {
+                Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+                Write-Host "Stopped Scheduled Task '$taskName'." -ForegroundColor Yellow
+            }
+        }
         $pidFiles = Get-ChildItem $QueueDir -Filter "worker_*.pid" -ErrorAction SilentlyContinue
         foreach ($pf in $pidFiles) {
             $pidVal = (Get-Content $pf.FullName -Raw).Trim()

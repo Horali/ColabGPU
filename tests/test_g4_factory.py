@@ -291,6 +291,29 @@ def test_daemon_executes_recovers_from_404_stops_idle_and_respects_cu_cap(tmp_pa
     assert daemon.stop_requested
 
 
+def test_daemon_run_forever_writes_startup_log_handles_none_stdout_and_cleans_pid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    rec = RecordingWslRunner()
+    logs_dir = tmp_path / "logs"
+    pid_file = tmp_path / "worker_1.pid"
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=logs_dir)
+    daemon = G4Daemon(
+        worker_id=1,
+        cu_cap=50.0,
+        db=db,
+        runner=runner,
+        logs_dir=logs_dir,
+        pid_file=pid_file,
+        sleeper=lambda _s: None,
+    )
+    monkeypatch.setattr("sys.stdout", None)
+    rc = daemon.run_forever(once=True)
+    assert rc == 0
+    assert not pid_file.exists()
+    log_txt = (logs_dir / "daemon_w1.log").read_text(encoding="utf-8")
+    assert "Daemon worker 1 started" in log_txt
+
+
 def test_data_feeder_dry_run_and_catalog_excludes_zindi_drivendata(tmp_path: Path) -> None:
     catalog_entries = load_catalog(DEFAULT_CATALOG_PATH)
     names_and_projects = " ".join(f"{e['name']} {e['project']} {e.get('notes','')}" for e in catalog_entries).lower()
