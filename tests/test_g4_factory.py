@@ -197,6 +197,23 @@ def test_g4_capacity_falls_back_to_a100(tmp_path: Path) -> None:
     assert any("--high-mem" in c for c in rec.calls if "new" in c)
 
 
+def test_g4_timeout_also_falls_back_to_a100(tmp_path: Path) -> None:
+    class TimeoutG4Runner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new" and "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "G4":
+                self.calls.append(cmd)
+                return CommandResult(1, "", "Command timed out after 180.0s")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec = TimeoutG4Runner(gpu_line="NVIDIA A100-SXM4-80GB, 81920 MiB")
+    runner = ColabRunner(worker_id=2, command_runner=rec, logs_dir=tmp_path / "logs")
+    line, tier = runner.ensure_session("g4_factory_w2", gpu="G4", allow_a100_fallback=True)
+    assert "A100" in line
+    assert tier == "A100"
+
+
 def test_drive_shim_blocks_mlbb_bbai_lab_and_never_calls_drivemount(tmp_path: Path) -> None:
     rec = RecordingWslRunner()
     runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")

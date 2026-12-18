@@ -42,12 +42,16 @@ _SESSION_LOST_PATTERNS: tuple[str, ...] = (
     "no active sessions",
 )
 _CAPACITY_PATTERNS: tuple[str, ...] = (
+    "502",
     "503",
+    "504",
     "service unavailable",
     "capacity",
     "unavailable",
     "resource exhausted",
     "no gpu",
+    "timed out",
+    "timeout",
     "400",
 )
 _AUTH_ERROR_PATTERNS: tuple[str, ...] = (
@@ -351,7 +355,7 @@ class ColabRunner:
             if cand == "A100":
                 new_cmd.append("--high-mem")
             try:
-                self._invoke(new_cmd, use_worker_config=True, timeout_s=180.0, check=True)
+                self._invoke(new_cmd, use_worker_config=True, timeout_s=240.0, check=True)
                 return self.verify_gpu_or_abort(session)
             except ColabAuthError:
                 raise
