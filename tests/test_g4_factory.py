@@ -12,6 +12,7 @@ import pytest
 from factory.colab_runner import (
     ColabCapacityError,
     ColabRunner,
+    ColabRunnerError,
     ColabSessionLostError,
     CommandResult,
     WrongGpuError,
@@ -494,3 +495,37 @@ def test_data_feeder_dry_run_and_catalog_excludes_zindi_drivendata(tmp_path: Pat
 
     repeat = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False, prep_runner=fake_prep)
     assert repeat[0].state == "already_pending"
+
+
+def test_status_timeout_proceeds_to_new_or_capacity_without_burning_retry(tmp_path: Path) -> None:
+    class StatusTimeoutRunner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "status":
+                self.calls.append(cmd)
+                raise ColabRunnerError("Command timed out after 45.0s: colab status -s g4_factory_w1")
+            if subcmd == "new":
+                self.calls.append(cmd)
+                return CommandResult(1, "", "503 Service Unavailable")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    runner = ColabRunner(worker_id=1, command_runner=StatusTimeoutRunner(), logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabCapacityError, match="503"):
+        runner.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=True)
+
+    db = QueueDB(tmp_path / "factory.sqlite3")
+    db.enqueue_job(name="status_timeout_job", project="ClipMaker", script_path=str(tmp_path / "s.py"), gpu="G4")
+    sleeps: list[float] = []
+    daemon = G4Daemon(
+        worker_id=1,
+        capacity_backoff_s=180.0,
+        db=db,
+        runner=runner,
+        logs_dir=tmp_path / "logs",
+        sleeper=sleeps.append,
+    )
+    assert daemon.step() == "worked"
+    assert sleeps == [180.0]
+    j = db.get_job("status_timeout_job")
+    assert j is not None and j.status == "pending" and j.retries == 0

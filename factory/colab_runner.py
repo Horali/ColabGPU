@@ -342,7 +342,12 @@ class ColabRunner:
         if target not in ("G4", "A100", "H100"):
             raise WrongGpuError(f"Requested unapproved GPU {gpu!r}. Use G4, A100, or H100.")
 
-        status = self._invoke(["status", "-s", session], use_worker_config=True, timeout_s=45.0, check=False)
+        try:
+            status = self._invoke(["status", "-s", session], use_worker_config=True, timeout_s=45.0, check=False)
+        except ColabAuthError:
+            raise
+        except ColabRunnerError as exc:
+            status = CommandResult(1, "", str(exc))
         if status.returncode == 0 and not any(p in status.combined.lower() for p in _SESSION_LOST_PATTERNS):
             try:
                 return self.verify_gpu_or_abort(session)
