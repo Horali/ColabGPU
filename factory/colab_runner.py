@@ -264,21 +264,26 @@ class ColabRunner:
         command_runner: CommandRunner = default_wsl_runner,
         logs_dir: Path = DEFAULT_LOGS_DIR,
         exec_idle_timeout_s: float = 0.0,
+        config_path_override: str | None = None,
     ) -> None:
         self.worker_id = int(worker_id)
         self._run = command_runner
         self.logs_dir = Path(logs_dir)
         self.exec_idle_timeout_s = float(exec_idle_timeout_s)
+        self._config_path_override = config_path_override
+
+    def _worker_config_wsl(self) -> str:
+        """Resolved per-worker or per-slot colab-cli config JSON path in WSL."""
+        return self._config_path_override or f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json"
 
     def config_path_wsl(self) -> str:
         """Isolated per-worker session config path inside WSL ``~/.config/colab-cli``."""
-        return f"~/.config/colab-cli/worker_{self.worker_id}.json"
+        return self._config_path_override or f"~/.config/colab-cli/worker_{self.worker_id}.json"
 
     def _build_cmd(self, subargs: Sequence[str], *, use_worker_config: bool = True) -> list[str]:
         cmd = ["colab"]
         if use_worker_config:
-            # Expand tilde cleanly in bash via $HOME if needed, or pass explicit relative under $HOME:
-            cmd.extend(["--config", f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json"])
+            cmd.extend(["--config", self._worker_config_wsl()])
         cmd.extend(subargs)
         return cmd
 
@@ -333,7 +338,7 @@ class ColabRunner:
             WSL_COLAB_PYTHON,
             WSL_ADOPT_SCRIPT,
             "--config",
-            f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json",
+            self._worker_config_wsl(),
             "--session",
             session,
             "--min-vram-gb",
@@ -362,7 +367,7 @@ class ColabRunner:
             WSL_COLAB_PYTHON,
             WSL_ADOPT_SCRIPT,
             "--config",
-            f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json",
+            self._worker_config_wsl(),
             "--session",
             session,
             "--unregister",
@@ -371,6 +376,50 @@ class ColabRunner:
             self._run(cmd, timeout_s=30.0)
         except Exception:
             pass
+
+    def clone_session_to_slot(self, src_session: str, *, slot_id: int) -> tuple["ColabRunner", str]:
+        """Clone an active VM session into an isolated slot config with an independent kernel."""
+        slot_cfg = f"/home/horali/.config/colab-cli/worker_{self.worker_id}_slot_{int(slot_id)}.json"
+        slot_session = f"{src_session}_slot_{int(slot_id)}"
+        cmd = [
+            WSL_COLAB_PYTHON,
+            WSL_ADOPT_SCRIPT,
+            "--config",
+            slot_cfg,
+            "--session",
+            slot_session,
+            "--clone-from",
+            self._worker_config_wsl(),
+            "--from-session",
+            src_session,
+        ]
+        res = self._run(cmd, timeout_s=30.0)
+        cloned_ok = False
+        if res.returncode == 0:
+            for raw_line in reversed(res.stdout.splitlines()):
+                line = raw_line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        cloned_ok = bool(json.loads(line).get("cloned"))
+                        break
+                    except json.JSONDecodeError:
+                        pass
+        if not cloned_ok:
+            raise ColabRunnerError(
+                f"Failed to clone session '{src_session}' into slot {slot_id}: {res.combined}"
+            )
+        slot_runner = ColabRunner(
+            worker_id=self.worker_id,
+            command_runner=self._run,
+            logs_dir=self.logs_dir,
+            exec_idle_timeout_s=self.exec_idle_timeout_s,
+            config_path_override=slot_cfg,
+        )
+        return slot_runner, slot_session
+
+    def cleanup_slot(self, slot_runner: "ColabRunner", slot_session: str) -> None:
+        """Remove a cloned slot session locally without stopping the shared remote VM."""
+        slot_runner._unregister_local_session(slot_session)
 
     def verify_gpu_or_abort(
         self,

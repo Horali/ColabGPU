@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Sequence
@@ -19,9 +21,10 @@ from .colab_runner import (
     ColabSessionLostError,
     WrongGpuError,
     estimate_cu_burn,
+    parse_nvidia_smi_vram_gb,
 )
 from .data_feeder import DEFAULT_CATALOG_PATH, refill_queue
-from .queue_db import JobRecord, QueueDB, utc_now_iso
+from .queue_db import JobRecord, QueueDB, job_pack_group, job_vram_est_gb, utc_now_iso
 
 
 class G4Daemon:
@@ -36,6 +39,9 @@ class G4Daemon:
         poll_seconds: float = 60.0,
         capacity_backoff_s: float = 180.0,
         max_capacity_backoff_s: float = 900.0,
+        max_packed_jobs: int = 3,
+        vram_budget_gb: float = 80.0,
+        pack_stagger_s: float = 25.0,
         feed_hook: bool = False,
         db: QueueDB | None = None,
         runner: ColabRunner | None = None,
@@ -51,6 +57,9 @@ class G4Daemon:
         self.poll_seconds = max(0.0, float(poll_seconds))
         self.capacity_backoff_seconds = max(0.0, float(capacity_backoff_s))
         self.max_capacity_backoff_seconds = max(self.capacity_backoff_seconds, float(max_capacity_backoff_s))
+        self.max_packed_jobs = max(1, int(max_packed_jobs))
+        self.vram_budget_gb = max(0.0, float(vram_budget_gb))
+        self.pack_stagger_s = max(0.0, float(pack_stagger_s))
         self.feed_hook = bool(feed_hook)
         self.db = db or QueueDB(DEFAULT_DB_PATH)
         self.logs_dir = Path(logs_dir)
@@ -68,17 +77,19 @@ class G4Daemon:
         self.stop_requested = False
         self.auth_blocked = False
         self._consecutive_capacity_waits = 0
+        self._log_lock = threading.Lock()
 
     def _log(self, msg: str) -> None:
         line = f"[{utc_now_iso()}][w{self.worker_id}] {msg}"
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        with self.daemon_log.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
-        if sys.stdout is not None:
-            try:
-                print(line, flush=True)
-            except OSError:
-                pass
+        with self._log_lock:
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+            with self.daemon_log.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+            if sys.stdout is not None:
+                try:
+                    print(line, flush=True)
+                except OSError:
+                    pass
 
     def _teardown_vm(self, reason: str) -> None:
         if self.vm_active:
@@ -104,9 +115,145 @@ class G4Daemon:
             except Exception as exc:
                 self._log(f"Warning in feed-hook: {exc}")
 
+    def _run_job_body(
+        self,
+        slot_job: JobRecord,
+        slot_runner: ColabRunner,
+        slot_session: str,
+    ) -> tuple[Path, list[Path]]:
+        """Upload inputs, run job script/notebook, and download outputs inside ``slot_session``."""
+        job_log = self.logs_dir / f"job_{slot_job.name}.log"
+        drive_root_rel = slot_job.env_vars.get("COLAB_DRIVE_ROOT_REL") or slot_job.env_vars.get("CLIPMAKER_M6_DRIVE_ROOT")
+        slot_runner.install_headless_drive_shim(slot_session, drive_root_rel=drive_root_rel)
+        if slot_job.upload_paths:
+            uploaded = slot_runner.upload_inputs(
+                slot_session,
+                slot_job.upload_paths,
+                remote_dir=f"/content/jobs/{slot_job.name}",
+                drive_root_rel=drive_root_rel,
+            )
+            self._log(f"Uploaded {len(uploaded)} input target(s) for '{slot_job.name}'")
+
+        if slot_job.pip_packages:
+            self._log(f"Installing {len(slot_job.pip_packages)} package(s) on '{slot_session}'")
+            slot_runner.install_packages(slot_session, slot_job.pip_packages)
+
+        slot_runner.exec_job(
+            slot_session,
+            job_name=slot_job.name,
+            script_path=slot_job.script_path,
+            env_vars=slot_job.env_vars,
+            max_hours=slot_job.max_hours,
+            log_file=job_log,
+        )
+
+        downloaded = slot_runner.download_outputs(slot_session, slot_job.download_map)
+        return job_log, downloaded
+
+    def _run_packed_batch(
+        self,
+        batch: list[JobRecord],
+        *,
+        gpu_tier: str,
+        t_start: float,
+        started_iso: str,
+        seed_group: str,
+        used_vram: float,
+        effective_budget: float,
+    ) -> None:
+        """Execute compatible jobs concurrently in isolated Jupyter kernels on one live VM."""
+        batch_names = ", ".join(j.name for j in batch)
+        self._log(
+            f"Packing {len(batch)} jobs on '{self.session_name}' "
+            f"(group={seed_group}, est_vram={used_vram:.1f}/{effective_budget:.1f} GB): {batch_names}"
+        )
+
+        slots: list[tuple[int, JobRecord, ColabRunner, str, bool]] = [
+            (0, batch[0], self.runner, self.session_name, False)
+        ]
+        for idx, extra in enumerate(batch[1:], start=1):
+            try:
+                slot_runner, slot_session = self.runner.clone_session_to_slot(self.session_name, slot_id=idx)
+                slots.append((idx, extra, slot_runner, slot_session, True))
+            except Exception as exc:
+                self.db.requeue_without_retry_penalty(
+                    extra.id,
+                    error=f"slot clone failed: {exc}",
+                    log_path=str(self.logs_dir / f"job_{extra.name}.log"),
+                )
+                self._log(f"Slot clone failed for '{extra.name}' -> returned to pending: {exc}")
+
+        def _run_slot(
+            slot_idx: int,
+            slot_job: JobRecord,
+            slot_runner: ColabRunner,
+            slot_session: str,
+            is_cloned: bool,
+        ) -> tuple[JobRecord, Path, list[Path] | None, Exception | None]:
+            slot_log = self.logs_dir / f"job_{slot_job.name}.log"
+            try:
+                if slot_idx > 0 and self.pack_stagger_s > 0.0:
+                    self._sleep(slot_idx * self.pack_stagger_s)
+                slot_log, downloaded = self._run_job_body(slot_job, slot_runner, slot_session)
+                return slot_job, slot_log, downloaded, None
+            except Exception as exc:
+                return slot_job, slot_log, None, exc
+            finally:
+                if is_cloned:
+                    self.runner.cleanup_slot(slot_runner, slot_session)
+
+        with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+            futures = [pool.submit(_run_slot, *slot_spec) for slot_spec in slots]
+            results = [fut.result() for fut in futures]
+
+        elapsed_s = max(0.0, self._clock() - t_start)
+        batch_cu = estimate_cu_burn(gpu_tier, elapsed_s)
+        active_jobs = [r[0] for r in results]
+        self.db.record_session_cu(
+            session_name=self.session_name,
+            worker_id=self.worker_id,
+            gpu_type=gpu_tier,
+            started_at=started_iso,
+            stopped_at=None,
+            estimated_cu=batch_cu,
+            job_name="+".join(j.name for j in active_jobs),
+        )
+
+        saw_auth = False
+        saw_lost = False
+        cu_share = batch_cu / len(slots)
+        for slot_job, slot_log, downloaded, exc in results:
+            if exc is None:
+                dl_count = len(downloaded or [])
+                self.db.mark_done(slot_job.id, cu_used=cu_share, log_path=str(slot_log))
+                self._log(
+                    f"Completed packed job '{slot_job.name}' in {elapsed_s / 60.0:.1f}m "
+                    f"(~{cu_share:.2f} CU share of {batch_cu:.2f} CU batch, downloaded {dl_count} file(s))."
+                )
+            elif isinstance(exc, FileNotFoundError):
+                self.db.mark_failed_or_retry(slot_job.id, error=str(exc), retryable=False, log_path=str(slot_log))
+                self._log(f"MISSING FILE -> packed job '{slot_job.name}' failed: {exc}")
+            elif isinstance(exc, ColabAuthError):
+                self.db.mark_failed_or_retry(slot_job.id, error=str(exc), retryable=True, log_path=str(slot_log))
+                saw_auth = True
+                self._log(f"AUTH BLOCKED in packed job '{slot_job.name}': {exc}")
+            elif isinstance(exc, ColabSessionLostError):
+                status = self.db.mark_failed_or_retry(slot_job.id, error=str(exc), retryable=True, log_path=str(slot_log))
+                saw_lost = True
+                self._log(f"Packed job '{slot_job.name}' session lost -> {status}: {exc}")
+            else:
+                status = self.db.mark_failed_or_retry(slot_job.id, error=str(exc), retryable=True, log_path=str(slot_log))
+                self._log(f"Packed job '{slot_job.name}' error -> {status} (keeping live VM warm): {exc}")
+
+        if saw_auth:
+            self._teardown_vm("auth_error")
+            self.auth_blocked = True
+            self.stop_requested = True
+        elif saw_lost:
+            self._teardown_vm("session_lost_recovery")
+
     def _execute_job(self, job: JobRecord) -> None:
         job_log = self.logs_dir / f"job_{job.name}.log"
-        drive_root_rel = job.env_vars.get("COLAB_DRIVE_ROOT_REL") or job.env_vars.get("CLIPMAKER_M6_DRIVE_ROOT")
         t_start: float | None = None
         started_iso = utc_now_iso()
 
@@ -127,30 +274,46 @@ class G4Daemon:
             started_iso = utc_now_iso()
             self._log(f"Verified GPU for '{job.name}': {gpu_line} (tier={gpu_tier})")
 
-            self.runner.install_headless_drive_shim(self.session_name, drive_root_rel=drive_root_rel)
-            if job.upload_paths:
-                uploaded = self.runner.upload_inputs(
-                    self.session_name,
-                    job.upload_paths,
-                    remote_dir=f"/content/jobs/{job.name}",
-                    drive_root_rel=drive_root_rel,
+            live_vram_gb = parse_nvidia_smi_vram_gb(gpu_line) or 95.0
+            effective_budget = min(self.vram_budget_gb, max(0.0, live_vram_gb - 12.0))
+            seed_group = job_pack_group(job.name, job.env_vars)
+            used_vram = job_vram_est_gb(job.env_vars)
+            batch: list[JobRecord] = [job]
+
+            if (
+                self.max_packed_jobs > 1
+                and not seed_group.startswith("exclusive:")
+                and used_vram < effective_budget
+            ):
+                while len(batch) < self.max_packed_jobs:
+                    rem_vram = effective_budget - used_vram
+                    if rem_vram <= 0.0:
+                        break
+                    extra = self.db.claim_compatible_job(
+                        self.worker_id,
+                        pack_group=seed_group,
+                        max_vram_gb=rem_vram,
+                        gpu_vram_gb=live_vram_gb,
+                        log_path=str(self.logs_dir),
+                    )
+                    if extra is None:
+                        break
+                    batch.append(extra)
+                    used_vram += job_vram_est_gb(extra.env_vars)
+
+            if len(batch) >= 2:
+                self._run_packed_batch(
+                    batch,
+                    gpu_tier=gpu_tier,
+                    t_start=t_start,
+                    started_iso=started_iso,
+                    seed_group=seed_group,
+                    used_vram=used_vram,
+                    effective_budget=effective_budget,
                 )
-                self._log(f"Uploaded {len(uploaded)} input target(s) for '{job.name}'")
+                return
 
-            if job.pip_packages:
-                self._log(f"Installing {len(job.pip_packages)} package(s) on '{self.session_name}'")
-                self.runner.install_packages(self.session_name, job.pip_packages)
-
-            self.runner.exec_job(
-                self.session_name,
-                job_name=job.name,
-                script_path=job.script_path,
-                env_vars=job.env_vars,
-                max_hours=job.max_hours,
-                log_file=job_log,
-            )
-
-            downloaded = self.runner.download_outputs(self.session_name, job.download_map)
+            job_log, downloaded = self._run_job_body(job, self.runner, self.session_name)
             elapsed_s = max(0.0, self._clock() - t_start)
             cu_burn = estimate_cu_burn(gpu_tier, elapsed_s)
             self.db.record_session_cu(
@@ -307,6 +470,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--poll-seconds", type=float, default=60.0)
     parser.add_argument("--capacity-backoff-s", type=float, default=180.0)
     parser.add_argument("--max-capacity-backoff-s", type=float, default=900.0)
+    parser.add_argument("--max-packed-jobs", type=int, default=3)
+    parser.add_argument("--vram-budget-gb", type=float, default=80.0)
+    parser.add_argument("--pack-stagger-s", type=float, default=25.0)
     parser.add_argument("--feed-hook", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
@@ -320,6 +486,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         poll_seconds=args.poll_seconds,
         capacity_backoff_s=args.capacity_backoff_s,
         max_capacity_backoff_s=args.max_capacity_backoff_s,
+        max_packed_jobs=args.max_packed_jobs,
+        vram_budget_gb=args.vram_budget_gb,
+        pack_stagger_s=args.pack_stagger_s,
         feed_hook=args.feed_hook,
         db=QueueDB(args.db),
         catalog_path=args.catalog,

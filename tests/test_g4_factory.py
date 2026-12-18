@@ -61,6 +61,14 @@ class RecordingWslRunner:
         self.calls.append(cmd)
         subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
 
+        if len(cmd) > 1 and "colab_adopt.py" in cmd[1]:
+            if "--unregister" in cmd:
+                return CommandResult(0, '{"unregistered": true}\n', "")
+            if "--clone-from" in cmd:
+                sess = cmd[cmd.index("--session") + 1] if "--session" in cmd else "cloned"
+                return CommandResult(0, json.dumps({"cloned": True, "session": sess, "endpoint": "gpu-g4-live"}) + "\n", "")
+            return CommandResult(0, '{"adopted": false}\n', "")
+
         if subcmd == "status":
             if self.status_alive:
                 return CommandResult(0, "RUNNING", "")
@@ -691,3 +699,150 @@ def test_daemon_keeps_live_vm_warm_on_script_error(tmp_path: Path) -> None:
     assert not any("stop" in c for c in rec.calls)
     j = db.get_job("warm_job")
     assert j is not None and j.status == "pending" and j.retries == 1
+
+
+def test_claim_compatible_job_respects_group_and_vram_budget(tmp_path: Path) -> None:
+    db = QueueDB(tmp_path / "pack_claim.sqlite3")
+    db.enqueue_job(
+        name="seed_std",
+        project="MetaculusBot",
+        script_path="a.ipynb",
+        priority=10,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "12"},
+    )
+    db.enqueue_job(
+        name="other_group",
+        project="QuantBot",
+        script_path="b.ipynb",
+        priority=12,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_quantbot_t4", "COLAB_VRAM_EST_GB": "35"},
+    )
+    db.enqueue_job(
+        name="std_fits",
+        project="QuantBot",
+        script_path="c.ipynb",
+        priority=14,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "10"},
+    )
+    db.enqueue_job(
+        name="std_too_big",
+        project="QuantBot",
+        script_path="d.ipynb",
+        priority=16,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "60"},
+    )
+
+    seed = db.claim_next_job(1)
+    assert seed is not None and seed.name == "seed_std"
+    # Remaining budget = 50 GB -> skips other_group, claims std_fits, skips std_too_big
+    next_fit = db.claim_compatible_job(1, pack_group="pack_std_ml", max_vram_gb=50.0, gpu_vram_gb=95.0)
+    assert next_fit is not None and next_fit.name == "std_fits"
+    assert db.claim_compatible_job(1, pack_group="pack_std_ml", max_vram_gb=40.0, gpu_vram_gb=95.0) is None
+    assert db.claim_compatible_job(1, pack_group="exclusive:anything", max_vram_gb=40.0, gpu_vram_gb=95.0) is None
+
+
+def test_daemon_packs_compatible_jobs_on_single_vm_with_single_cu_charge(tmp_path: Path) -> None:
+    db = QueueDB(tmp_path / "pack_daemon.sqlite3")
+    s1 = tmp_path / "meta.ipynb"
+    s2 = tmp_path / "deeplob.ipynb"
+    s3 = tmp_path / "fail_slot.ipynb"
+    s4 = tmp_path / "shock.ipynb"
+    nb_empty = '{"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}'
+    for p in (s1, s2, s3, s4):
+        p.write_text(nb_empty, encoding="utf-8")
+
+    db.enqueue_job(
+        name="meta_p1",
+        project="MetaculusBot",
+        script_path=str(s1),
+        priority=10,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "12"},
+    )
+    db.enqueue_job(
+        name="deeplob_p2",
+        project="QuantBot",
+        script_path=str(s2),
+        priority=12,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "10"},
+    )
+    db.enqueue_job(
+        name="fail_p3",
+        project="QuantBot",
+        script_path=str(s3),
+        priority=14,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_std_ml", "COLAB_VRAM_EST_GB": "8"},
+    )
+    db.enqueue_job(
+        name="shock_incompatible",
+        project="QuantBot",
+        script_path=str(s4),
+        priority=16,
+        gpu="G4",
+        env_vars={"COLAB_PACK_GROUP": "pack_quantbot_t4", "COLAB_VRAM_EST_GB": "35"},
+    )
+
+    class PackedTestRunner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "exec" and log_file is not None and "job_fail_p3.log" in str(log_file):
+                self.calls.append(cmd)
+                return CommandResult(1, "", "RuntimeError: simulated slot failure")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    clk = FakeClock(start=1000.0)
+    sleeps: list[float] = []
+
+    class AdvancingRunner(PackedTestRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            clk.advance(60.0)
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec = AdvancingRunner(gpu_line="NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB")
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    daemon = G4Daemon(
+        worker_id=1,
+        max_packed_jobs=3,
+        vram_budget_gb=80.0,
+        pack_stagger_s=10.0,
+        db=db,
+        runner=runner,
+        logs_dir=tmp_path / "logs",
+        clock=clk,
+        sleeper=sleeps.append,
+    )
+    assert daemon.step() == "worked"
+    assert sorted(sleeps) == [10.0, 20.0]
+
+    # Compatible succeeding slots finished done; incompatible stayed pending; failing slot kept VM warm
+    j1 = db.get_job("meta_p1")
+    j2 = db.get_job("deeplob_p2")
+    j3 = db.get_job("fail_p3")
+    j4 = db.get_job("shock_incompatible")
+    assert j1 is not None and j1.status == "done"
+    assert j2 is not None and j2.status == "done"
+    assert j3 is not None and j3.status == "pending" and j3.retries == 1
+    assert j4 is not None and j4.status == "pending" and j4.retries == 0
+
+    # Slot configs were unregistered cleanly WITHOUT calling `colab stop` and live VM remained active
+    assert daemon.vm_active is True
+    assert not any("stop" in c for c in rec.calls)
+    clone_calls = [c for c in rec.calls if "--clone-from" in c]
+    unreg_calls = [c for c in rec.calls if "--unregister" in c]
+    assert len(clone_calls) == 2
+    assert len(unreg_calls) == 2
+
+    # Exactly ONE CU ledger entry for the shared VM batch
+    rows = db.list_session_cu() if hasattr(db, "list_session_cu") else None
+    with db._connect() as conn:
+        ledger = conn.execute("SELECT * FROM cu_ledger").fetchall()
+    assert len(ledger) == 1
+    assert "meta_p1" in ledger[0]["job_name"] and "deeplob_p2" in ledger[0]["job_name"] and "fail_p3" in ledger[0]["job_name"]
+    assert db.total_cu_used() == pytest.approx(float(ledger[0]["estimated_cu"]))

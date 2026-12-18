@@ -60,6 +60,29 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def job_vram_est_gb(env_vars: Mapping[str, Any]) -> float:
+    """Return estimated peak VRAM in GiB for packing (`80.0` safe solo default if unannotated)."""
+    try:
+        est = float(env_vars.get("COLAB_VRAM_EST_GB", 0) or 0.0)
+    except (TypeError, ValueError):
+        est = 0.0
+    if est > 0.0:
+        return est
+    try:
+        min_vram = float(env_vars.get("COLAB_MIN_VRAM_GB", 0) or 0.0)
+    except (TypeError, ValueError):
+        min_vram = 0.0
+    if min_vram >= 75.0:
+        return min_vram
+    return 80.0
+
+
+def job_pack_group(job_name: str, env_vars: Mapping[str, Any]) -> str:
+    """Return compatibility pack group identifier (defaults to isolated solo group)."""
+    raw = str(env_vars.get("COLAB_PACK_GROUP") or "").strip()
+    return raw or f"exclusive:{job_name}"
+
+
 @dataclass(frozen=True)
 class JobRecord:
     """Structured job row loaded from ``jobs``."""
@@ -247,6 +270,72 @@ class QueueDB:
                         if req_vram < float(low_vram_threshold_gb):
                             chosen = cand
                             break
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'running', worker_id = ?, started_at = ?, updated_at = ?,
+                        log_path = COALESCE(?, log_path)
+                    WHERE id = ? AND status = 'pending'
+                    """,
+                    (int(worker_id), now, now, log_path, int(chosen["id"])),
+                )
+                updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (int(chosen["id"]),)).fetchone()
+                conn.execute("COMMIT;")
+                return JobRecord.from_row(updated) if updated is not None else None
+            except Exception:
+                conn.execute("ROLLBACK;")
+                raise
+
+    def claim_compatible_job(
+        self,
+        worker_id: int,
+        *,
+        pack_group: str,
+        max_vram_gb: float,
+        gpu_vram_gb: float | None = None,
+        log_path: str | None = None,
+    ) -> JobRecord | None:
+        """Atomically claim the highest-priority pending job compatible with ``pack_group`` and ``max_vram_gb``."""
+        if not pack_group or pack_group.startswith("exclusive:") or float(max_vram_gb) <= 0.0:
+            return None
+        self.init_db()
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE status = 'pending'
+                    ORDER BY priority ASC, id ASC
+                    """
+                ).fetchall()
+                chosen = None
+                for cand in rows:
+                    try:
+                        env_obj = json.loads(cand["env_vars"] or "{}")
+                        if not isinstance(env_obj, dict):
+                            env_obj = {}
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        env_obj = {}
+                    if job_pack_group(str(cand["name"]), env_obj) != pack_group:
+                        continue
+                    if job_vram_est_gb(env_obj) > float(max_vram_gb):
+                        continue
+                    if gpu_vram_gb is not None:
+                        try:
+                            req_vram = float(env_obj.get("COLAB_MIN_VRAM_GB", 0) or 0.0)
+                        except (TypeError, ValueError):
+                            req_vram = 0.0
+                        if req_vram > float(gpu_vram_gb):
+                            continue
+                    chosen = cand
+                    break
+
+                if chosen is None:
+                    conn.execute("COMMIT;")
+                    return None
+
                 conn.execute(
                     """
                     UPDATE jobs

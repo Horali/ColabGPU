@@ -44,6 +44,16 @@ def main() -> int:
         action="store_true",
         help="Remove --session from local config store without unassigning the remote VM",
     )
+    ap.add_argument(
+        "--clone-from",
+        default="",
+        help="Source worker config JSON path to clone an active session from",
+    )
+    ap.add_argument(
+        "--from-session",
+        default="",
+        help="Source session alias inside --clone-from",
+    )
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
@@ -53,6 +63,30 @@ def main() -> int:
     if args.unregister:
         store.remove(args.session)
         print(json.dumps({"unregistered": True, "session": args.session}))
+        return 0
+
+    if str(args.clone_from).strip():
+        src_store = StateStore(str(args.clone_from).strip())
+        src = src_store.get(str(args.from_session).strip())
+        if src is None:
+            print(json.dumps({"cloned": False, "reason": "source_session_not_found"}))
+            return 1
+        cloned = SessionState(
+            name=args.session,
+            token=src.token,
+            url=src.url,
+            endpoint=src.endpoint,
+            token_expires_at=src.token_expires_at,
+            variant=src.variant,
+            accelerator=src.accelerator,
+            machine_shape=getattr(src, "machine_shape", "STANDARD"),
+            kernel_id=None,
+            session_id=None,
+            last_execution=None,
+            running=None,
+        )
+        store.add(cloned)
+        print(json.dumps({"cloned": True, "session": args.session, "endpoint": src.endpoint}))
         return 0
 
     st = State()

@@ -54,6 +54,8 @@
         "COLAB_DRIVE_ROOT_REL": "ClipMaker_ML/m6_viral_scorer",
         "COLAB_GPU": "1",
         "COLAB_MIN_VRAM_GB": "75",
+        "COLAB_PACK_GROUP": "m6_omni_exclusive",
+        "COLAB_VRAM_EST_GB": "75",
         "M6_ALLOW_40GB_OMNI_FALLBACK": "0",
         "M6_ENABLE_OMNI": "1",
         "M6_OMNI_TEACHER": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
@@ -89,6 +91,8 @@
         "COLAB_DRIVE_ROOT_REL": "MetaculusBot_ML",
         "METACULUS_DRIVE_ROOT": "MetaculusBot_ML",
         "COLAB_GPU": "1",
+        "COLAB_PACK_GROUP": "pack_std_ml",
+        "COLAB_VRAM_EST_GB": "12",
         "BASERATE_TEACHER_BACKBONE": "roberta-large",
         "BASERATE_DISTILL_TEACHERS": "1",
         "BASERATE_EPOCHS": "6",
@@ -121,7 +125,9 @@
       "prep_steps": [],
       "env_vars": {
         "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
-        "COLAB_GPU": "1"
+        "COLAB_GPU": "1",
+        "COLAB_PACK_GROUP": "pack_std_ml",
+        "COLAB_VRAM_EST_GB": "10"
       },
       "pip_packages": [],
       "download_map": {
@@ -150,6 +156,8 @@
       "env_vars": {
         "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
         "COLAB_GPU": "1",
+        "COLAB_PACK_GROUP": "pack_quantbot_t4",
+        "COLAB_VRAM_EST_GB": "35",
         "ENABLE_QWEN_RUBRIC": "1",
         "QWEN_RUBRIC_MODEL": "Qwen/Qwen2.5-14B-Instruct",
         "QWEN_MAX_SAMPLES": "6000",
@@ -183,6 +191,8 @@
       "env_vars": {
         "COLAB_DRIVE_ROOT_REL": "QuantBot_ML",
         "COLAB_GPU": "1",
+        "COLAB_PACK_GROUP": "pack_std_ml",
+        "COLAB_VRAM_EST_GB": "8",
         "META_VOL_OPTUNA_TRIALS": "120"
       },
       "pip_packages": [],
@@ -211,7 +221,9 @@
       "required_prep_files": [],
       "prep_steps": [],
       "env_vars": {
-        "COLAB_DRIVE_ROOT_REL": "CrunchDAO_ML/datacrunch2"
+        "COLAB_DRIVE_ROOT_REL": "CrunchDAO_ML/datacrunch2",
+        "COLAB_PACK_GROUP": "pack_std_ml",
+        "COLAB_VRAM_EST_GB": "20"
       },
       "pip_packages": [],
       "download_map": {

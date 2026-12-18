@@ -18,6 +18,8 @@ param(
     [int]$Workers = 1,
     [double]$CuCap = 1700.0,
     [double]$IdleStopMin = 5.0,
+    [int]$MaxPackedJobs = 3,
+    [int]$VramBudgetGb = 80,
     [switch]$NoFeedHook,
 
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -142,7 +144,9 @@ switch ($Action) {
                 "--cu-cap", "$CuCap",
                 "--idle-stop-min", "$IdleStopMin",
                 "--capacity-backoff-s", "300",
-                "--max-capacity-backoff-s", "1800"
+                "--max-capacity-backoff-s", "1800",
+                "--max-packed-jobs", "$MaxPackedJobs",
+                "--vram-budget-gb", "$VramBudgetGb"
             )
             if (-not $NoFeedHook) {
                 $argList += "--feed-hook"
