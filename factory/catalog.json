@@ -6,7 +6,7 @@
       "priority": 10,
       "gpu": "G4",
       "max_hours": 11.0,
-      "cu_estimate": 120.0,
+      "cu_estimate": 140.0,
       "enabled": true,
       "repo_candidates": [
         "C:\\Users\\child\\.t3\\worktrees\\ClipMaker\\explore-m6-viral-clip-s-36469d1c2ab63dc4",
@@ -53,16 +53,19 @@
         "CLIPMAKER_M6_DRIVE_ROOT": "ClipMaker_ML/m6_viral_scorer",
         "COLAB_DRIVE_ROOT_REL": "ClipMaker_ML/m6_viral_scorer",
         "COLAB_GPU": "1",
+        "COLAB_MIN_VRAM_GB": "75",
+        "M6_ALLOW_40GB_OMNI_FALLBACK": "0",
         "M6_ENABLE_OMNI": "1",
         "M6_OMNI_TEACHER": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-        "M6_TIER2_MAX_CLIPS": "2500"
+        "M6_TIER2_MAX_CLIPS": "4000",
+        "M6_TIER2_MAX_HOURS": "8.5"
       },
       "pip_packages": [],
       "download_map": {
         "/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/exports/*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\clipmaker_m6_wave1",
         "/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/datasets/synthetic_scorecard_tier2.jsonl": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\clipmaker_m6_wave1"
       },
-      "notes": "Trains Specialist M6 (Tier-2 extraction + native video+audio Qwen3-Omni-30B-A3B-Instruct / 40GB Qwen2.5-Omni-7B judge + M6a/M6b/M6c ONNX)."
+      "notes": "Trains Specialist M6 (3,998 pure >=5x/<=0.25x round-robin Tier-2 pairs, 80GB+ strict GPU lock for Qwen3-Omni-30B-A3B-Instruct, 8.5h safety budget, M6a/M6b/M6c ONNX)."
     },
     {
       "name": "metaculus_r2_baserate",

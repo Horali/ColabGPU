@@ -109,11 +109,14 @@ class G4Daemon:
         started_iso = utc_now_iso()
 
         try:
-            self._log(f"Starting job id={job.id} name='{job.name}' project='{job.project}' gpu={job.gpu}")
+            min_vram_gb = float(job.env_vars.get("COLAB_MIN_VRAM_GB", "0") or 0.0)
+            vram_note = f" min_vram_gb={min_vram_gb:.0f}" if min_vram_gb > 0 else ""
+            self._log(f"Starting job id={job.id} name='{job.name}' project='{job.project}' gpu={job.gpu}{vram_note}")
             gpu_line, gpu_tier = self.runner.ensure_session(
                 self.session_name,
                 gpu=job.gpu,
                 allow_a100_fallback=True,
+                min_vram_gb=min_vram_gb,
             )
             self._consecutive_capacity_waits = 0
             self.vm_active = True
@@ -219,7 +222,11 @@ class G4Daemon:
             return "capped"
 
         self._maybe_refill_queue()
-        job = self.db.claim_next_job(self.worker_id, log_path=str(self.logs_dir))
+        job = self.db.claim_next_job(
+            self.worker_id,
+            log_path=str(self.logs_dir),
+            prefer_low_vram_first=(self.worker_id >= 2),
+        )
         if job is None:
             now = self._clock()
             if self.idle_since is None:
@@ -255,6 +262,8 @@ class G4Daemon:
                 pass
 
         try:
+            if not once and self.worker_id > 1 and not self.stop_requested:
+                self._sleep(15.0)
             while not self.stop_requested:
                 outcome = self.step()
                 if once or self.stop_requested:

@@ -18,6 +18,7 @@ from factory.colab_runner import (
     WrongGpuError,
     classify_gpu_tier,
     is_approved_gpu,
+    parse_nvidia_smi_vram_gb,
     win_to_wsl_path,
     wsl_to_win_path,
 )
@@ -529,3 +530,93 @@ def test_status_timeout_proceeds_to_new_or_capacity_without_burning_retry(tmp_pa
     assert sleeps == [180.0]
     j = db.get_job("status_timeout_job")
     assert j is not None and j.status == "pending" and j.retries == 0
+
+
+def test_min_vram_80gb_guard_and_two_worker_lane_affinity(tmp_path: Path) -> None:
+    assert parse_nvidia_smi_vram_gb("NVIDIA A100-SXM4-40GB, 40960 MiB") == pytest.approx(40.0)
+    assert parse_nvidia_smi_vram_gb("NVIDIA A100-SXM4-80GB, 81920 MiB") == pytest.approx(80.0)
+    assert parse_nvidia_smi_vram_gb("NVIDIA RTX PRO 6000 Blackwell, 97887 MiB") == pytest.approx(95.59, abs=0.05)
+    assert parse_nvidia_smi_vram_gb("NO_GPU") is None
+
+    # 80GB+ strict job skips standard A100 (40GB), rejects 40GB returned by A100 --high-mem, and lands on H100 (80GB)
+    class VramGuardedRunner(RecordingWslRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.last_new_cmd: list[str] = []
+
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new":
+                self.last_new_cmd = cmd
+                gpu_arg = cmd[cmd.index("--gpu") + 1] if "--gpu" in cmd else ""
+                if gpu_arg == "G4":
+                    self.calls.append(cmd)
+                    return CommandResult(1, "", "503 Service Unavailable")
+                self.gpu_line = (
+                    "NVIDIA H100 80GB HBM3, 81559 MiB"
+                    if gpu_arg == "H100"
+                    else "NVIDIA A100-SXM4-40GB, 40960 MiB"
+                )
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec = VramGuardedRunner()
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    line, tier = runner.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=True, min_vram_gb=75.0)
+    assert "H100" in line and tier == "H100"
+    new_calls = [c for c in rec.calls if "new" in c]
+    assert len(new_calls) == 3
+    assert "--high-mem" in new_calls[1]  # skipped plain A100 (40GB)
+    assert any("stop" in c for c in rec.calls)  # stopped rejected 40GB A100 immediately
+
+    # If both A100-high-mem (returns 40GB) and H100 (returns 503) fail, raise ColabCapacityError without burning retry
+    class Reject40And503H100Runner(VramGuardedRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new" and "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "H100":
+                self.calls.append(cmd)
+                return CommandResult(1, "", "503 Service Unavailable")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    runner_fail = ColabRunner(worker_id=1, command_runner=Reject40And503H100Runner(), logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabCapacityError, match="503"):
+        runner_fail.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=True, min_vram_gb=75.0)
+    db_fail = QueueDB(tmp_path / "cap_vram.sqlite3")
+    db_fail.enqueue_job(
+        name="clipmaker_80gb",
+        project="ClipMaker",
+        script_path=str(tmp_path / "s.py"),
+        gpu="G4",
+        env_vars={"COLAB_MIN_VRAM_GB": "75"},
+    )
+    sleeps: list[float] = []
+    daemon_fail = G4Daemon(worker_id=1, capacity_backoff_s=180.0, db=db_fail, runner=runner_fail, logs_dir=tmp_path / "logs", sleeper=sleeps.append)
+    assert daemon_fail.step() == "worked"
+    assert sleeps == [180.0]
+    jf = db_fail.get_job("clipmaker_80gb")
+    assert jf is not None and jf.status == "pending" and jf.retries == 0
+
+    # Worker 2 claims low-VRAM Wave 2 jobs before competing with Worker 1 on 75GB+ M6
+    db_lane = QueueDB(tmp_path / "lanes.sqlite3")
+    db_lane.enqueue_job(
+        name="m6_heavy",
+        project="ClipMaker",
+        script_path="m6.ipynb",
+        priority=10,
+        gpu="G4",
+        env_vars={"COLAB_MIN_VRAM_GB": "75"},
+    )
+    db_lane.enqueue_job(
+        name="meta_light",
+        project="MetaculusBot",
+        script_path="meta.ipynb",
+        priority=15,
+        gpu="G4",
+        env_vars={},
+    )
+    w2_first = db_lane.claim_next_job(worker_id=2, prefer_low_vram_first=True)
+    w1_first = db_lane.claim_next_job(worker_id=1, prefer_low_vram_first=False)
+    assert w2_first is not None and w2_first.name == "meta_light"
+    assert w1_first is not None and w1_first.name == "m6_heavy"
+    assert db_lane.claim_next_job(worker_id=2, prefer_low_vram_first=True) is None

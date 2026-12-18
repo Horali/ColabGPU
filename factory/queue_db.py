@@ -212,24 +212,41 @@ class QueueDB:
                 conn.execute("ROLLBACK;")
                 raise
 
-    def claim_next_job(self, worker_id: int, *, log_path: str | None = None) -> JobRecord | None:
+    def claim_next_job(
+        self,
+        worker_id: int,
+        *,
+        log_path: str | None = None,
+        prefer_low_vram_first: bool = False,
+        low_vram_threshold_gb: float = 75.0,
+    ) -> JobRecord | None:
         """Atomically claim the highest-priority pending job for ``worker_id``."""
         self.init_db()
         now = utc_now_iso()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE;")
             try:
-                row = conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM jobs
                     WHERE status = 'pending'
                     ORDER BY priority ASC, id ASC
-                    LIMIT 1
                     """
-                ).fetchone()
-                if row is None:
+                ).fetchall()
+                if not rows:
                     conn.execute("COMMIT;")
                     return None
+                chosen = rows[0]
+                if prefer_low_vram_first:
+                    for cand in rows:
+                        try:
+                            env_obj = json.loads(cand["env_vars"] or "{}")
+                            req_vram = float(env_obj.get("COLAB_MIN_VRAM_GB", 0) or 0.0)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            req_vram = 0.0
+                        if req_vram < float(low_vram_threshold_gb):
+                            chosen = cand
+                            break
                 conn.execute(
                     """
                     UPDATE jobs
@@ -237,9 +254,9 @@ class QueueDB:
                         log_path = COALESCE(?, log_path)
                     WHERE id = ? AND status = 'pending'
                     """,
-                    (int(worker_id), now, now, log_path, int(row["id"])),
+                    (int(worker_id), now, now, log_path, int(chosen["id"])),
                 )
-                updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (int(row["id"]),)).fetchone()
+                updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (int(chosen["id"]),)).fetchone()
                 conn.execute("COMMIT;")
                 return JobRecord.from_row(updated) if updated is not None else None
             except Exception:

@@ -141,6 +141,18 @@ def parse_nvidia_smi_gpu(output: str) -> str:
     return "NO_GPU"
 
 
+def parse_nvidia_smi_vram_gb(gpu_line: str) -> float | None:
+    """Parse VRAM in GiB from ``nvidia-smi`` line (e.g. ``'40960 MiB' -> 40.0``)."""
+    text = gpu_line or ""
+    m_mib = re.search(r"(\d+(?:\.\d+)?)\s*mib\b", text, re.I)
+    if m_mib:
+        return float(m_mib.group(1)) / 1024.0
+    m_gib = re.search(r"(\d+(?:\.\d+)?)\s*gib\b", text, re.I)
+    if m_gib:
+        return float(m_gib.group(1))
+    return None
+
+
 def is_approved_gpu(gpu_line: str) -> bool:
     """Return True strictly for G4 (RTX PRO 6000 / Blackwell), A100, or H100/H200."""
     low = (gpu_line or "").strip().lower()
@@ -312,8 +324,8 @@ class ColabRunner:
         """Best-effort stop for all sessions tracked by this worker config."""
         self._invoke(["stop", "--all"], use_worker_config=True, timeout_s=60.0, check=False)
 
-    def verify_gpu_or_abort(self, session: str) -> tuple[str, str]:
-        """Verify attached GPU is G4/A100/H100 via ``nvidia-smi``; stop immediately if not."""
+    def verify_gpu_or_abort(self, session: str, *, min_vram_gb: float = 0.0) -> tuple[str, str]:
+        """Verify attached GPU is G4/A100/H100 (and meets ``min_vram_gb``) via ``nvidia-smi``."""
         py = (
             "import subprocess; "
             "r=subprocess.run(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'],"
@@ -328,6 +340,13 @@ class ColabRunner:
                 f"ABORTED & STOPPED session '{session}': unapproved GPU {gpu_line!r}. "
                 "Only G4 (RTX PRO 6000 / Blackwell), A100, and H100 are permitted (never L4/T4/CPU)."
             )
+        if float(min_vram_gb) > 0.0:
+            vram_gb = parse_nvidia_smi_vram_gb(gpu_line)
+            if vram_gb is not None and vram_gb < float(min_vram_gb):
+                self.stop_session(session)
+                raise ColabCapacityError(
+                    f"Assigned GPU {gpu_line!r} ({vram_gb:.1f} GB) is below required min_vram_gb={min_vram_gb:.0f} GB; stopped session."
+                )
         return gpu_line, classify_gpu_tier(gpu_line)
 
     def ensure_session(
@@ -336,6 +355,7 @@ class ColabRunner:
         *,
         gpu: str = "G4",
         allow_a100_fallback: bool = True,
+        min_vram_gb: float = 0.0,
     ) -> tuple[str, str]:
         """Ensure an active, GPU-verified Colab runtime for ``session``."""
         target = gpu.strip().upper()
@@ -350,15 +370,21 @@ class ColabRunner:
             status = CommandResult(1, "", str(exc))
         if status.returncode == 0 and not any(p in status.combined.lower() for p in _SESSION_LOST_PATTERNS):
             try:
-                return self.verify_gpu_or_abort(session)
-            except ColabSessionLostError:
+                return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
+            except (ColabSessionLostError, ColabCapacityError):
                 self.stop_session(session)
 
         candidates: list[tuple[str, bool]] = [(target, False)]
-        if target == "G4" and allow_a100_fallback:
-            candidates.extend([("A100", False), ("A100", True), ("H100", False)])
-        elif target == "A100":
-            candidates.extend([("A100", True), ("H100", False)])
+        if float(min_vram_gb) >= 75.0:
+            if target == "G4" and allow_a100_fallback:
+                candidates.extend([("A100", True), ("H100", False)])
+            elif target == "A100":
+                candidates = [("A100", True), ("H100", False)]
+        else:
+            if target == "G4" and allow_a100_fallback:
+                candidates.extend([("A100", False), ("A100", True), ("H100", False)])
+            elif target == "A100":
+                candidates.extend([("A100", True), ("H100", False)])
 
         last_err: Exception | None = None
         for cand, high_mem in candidates:
@@ -367,10 +393,15 @@ class ColabRunner:
                 new_cmd.append("--high-mem")
             try:
                 self._invoke(new_cmd, use_worker_config=True, timeout_s=240.0, check=True)
-                return self.verify_gpu_or_abort(session)
+                return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
             except ColabAuthError:
                 raise
             except WrongGpuError:
+                raise
+            except ColabCapacityError as exc:
+                last_err = exc
+                if (cand, high_mem) != candidates[-1]:
+                    continue
                 raise
             except ColabRunnerError as exc:
                 last_err = exc
