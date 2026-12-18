@@ -79,6 +79,10 @@ class ColabAuthError(ColabRunnerError):
     """Raised when OAuth credentials are missing, expired, or require interactive login."""
 
 
+class ColabCapacityError(ColabRunnerError):
+    """Raised when Colab GPU capacity/503 prevents provisioning."""
+
+
 @dataclass(frozen=True)
 class CommandResult:
     """Captured result from invoking a WSL/Colab command."""
@@ -345,14 +349,16 @@ class ColabRunner:
             except ColabSessionLostError:
                 self.stop_session(session)
 
-        candidates = [target]
-        if allow_a100_fallback and target == "G4":
-            candidates.append("A100")
+        candidates: list[tuple[str, bool]] = [(target, False)]
+        if target == "G4" and allow_a100_fallback:
+            candidates.extend([("A100", False), ("A100", True)])
+        elif target == "A100":
+            candidates.append(("A100", True))
 
         last_err: Exception | None = None
-        for cand in candidates:
+        for cand, high_mem in candidates:
             new_cmd = ["new", "-s", session, "--gpu", cand]
-            if cand == "A100":
+            if high_mem:
                 new_cmd.append("--high-mem")
             try:
                 self._invoke(new_cmd, use_worker_config=True, timeout_s=240.0, check=True)
@@ -364,8 +370,10 @@ class ColabRunner:
             except ColabRunnerError as exc:
                 last_err = exc
                 low = str(exc).lower()
-                if any(p in low for p in _CAPACITY_PATTERNS) and cand != candidates[-1]:
-                    continue
+                if any(p in low for p in _CAPACITY_PATTERNS):
+                    if (cand, high_mem) != candidates[-1]:
+                        continue
+                    raise ColabCapacityError(str(exc)) from exc
                 raise
         assert last_err is not None
         raise last_err

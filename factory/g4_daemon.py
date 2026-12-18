@@ -13,6 +13,7 @@ from typing import Callable, Sequence
 from . import DEFAULT_CU_CAP, DEFAULT_DB_PATH, DEFAULT_LOGS_DIR
 from .colab_runner import (
     ColabAuthError,
+    ColabCapacityError,
     ColabRunner,
     ColabRunnerError,
     ColabSessionLostError,
@@ -33,6 +34,7 @@ class G4Daemon:
         cu_cap: float = DEFAULT_CU_CAP,
         idle_stop_min: float = 5.0,
         poll_seconds: float = 60.0,
+        capacity_backoff_s: float = 120.0,
         feed_hook: bool = False,
         db: QueueDB | None = None,
         runner: ColabRunner | None = None,
@@ -46,6 +48,7 @@ class G4Daemon:
         self.cu_cap = float(cu_cap)
         self.idle_stop_seconds = max(0.0, float(idle_stop_min) * 60.0)
         self.poll_seconds = max(0.0, float(poll_seconds))
+        self.capacity_backoff_seconds = max(0.0, float(capacity_backoff_s))
         self.feed_hook = bool(feed_hook)
         self.db = db or QueueDB(DEFAULT_DB_PATH)
         self.logs_dir = Path(logs_dir)
@@ -171,6 +174,13 @@ class G4Daemon:
         except FileNotFoundError as exc:
             self.db.mark_failed_or_retry(job.id, error=str(exc), retryable=False, log_path=str(job_log))
             self._log(f"MISSING FILE -> job '{job.name}' failed: {exc}")
+        except ColabCapacityError as exc:
+            self._teardown_vm("capacity_backoff")
+            status = self.db.mark_failed_or_retry(job.id, error=str(exc), retryable=True, log_path=str(job_log))
+            self._log(
+                f"CAPACITY/503 BACKOFF ({self.capacity_backoff_seconds:.0f}s) -> job '{job.name}' marked {status}: {exc}"
+            )
+            self._sleep(self.capacity_backoff_seconds)
         except (ColabSessionLostError, ColabRunnerError, Exception) as exc:
             if t_start is not None:
                 elapsed_s = max(0.0, self._clock() - t_start)
