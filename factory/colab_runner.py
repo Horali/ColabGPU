@@ -19,9 +19,11 @@ from . import DEFAULT_LOGS_DIR, FACTORY_ROOT
 
 WSL_DISTRO: str = "Ubuntu"
 WSL_ENV_SCRIPT: str = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env.sh"
+WSL_COLAB_PYTHON: str = "/home/horali/.local/share/uv/tools/google-colab-cli/bin/python3"
+WSL_ADOPT_SCRIPT: str = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_adopt.py"
 
 GPU_CU_RATES: dict[str, float] = {
-    "G4": 8.0,
+    "G4": 12.35,
     "A100": 12.5,
     "H100": 19.0,
 }
@@ -324,7 +326,59 @@ class ColabRunner:
         """Best-effort stop for all sessions tracked by this worker config."""
         self._invoke(["stop", "--all"], use_worker_config=True, timeout_s=60.0, check=False)
 
-    def verify_gpu_or_abort(self, session: str, *, min_vram_gb: float = 0.0) -> tuple[str, str]:
+    def adopt_existing_session(self, session: str, *, min_vram_gb: float = 0.0) -> bool:
+        """Adopt an unclaimed live Chrome/Colab session (0 POST /tun/m/assign calls)."""
+        peer_id = 2 if self.worker_id == 1 else 1
+        cmd = [
+            WSL_COLAB_PYTHON,
+            WSL_ADOPT_SCRIPT,
+            "--config",
+            f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json",
+            "--session",
+            session,
+            "--min-vram-gb",
+            str(float(min_vram_gb)),
+            "--peer-config",
+            f"/home/horali/.config/colab-cli/worker_{peer_id}.json",
+        ]
+        try:
+            res = self._run(cmd, timeout_s=45.0)
+        except ColabRunnerError:
+            return False
+        if res.returncode != 0:
+            return False
+        for raw_line in reversed(res.stdout.splitlines()):
+            line = raw_line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    return bool(json.loads(line).get("adopted"))
+                except json.JSONDecodeError:
+                    return False
+        return False
+
+    def _unregister_local_session(self, session: str) -> None:
+        """Remove ``session`` from this worker's local store without terminating the remote VM."""
+        cmd = [
+            WSL_COLAB_PYTHON,
+            WSL_ADOPT_SCRIPT,
+            "--config",
+            f"/home/horali/.config/colab-cli/worker_{self.worker_id}.json",
+            "--session",
+            session,
+            "--unregister",
+        ]
+        try:
+            self._run(cmd, timeout_s=30.0)
+        except Exception:
+            pass
+
+    def verify_gpu_or_abort(
+        self,
+        session: str,
+        *,
+        min_vram_gb: float = 0.0,
+        stop_on_low_vram: bool = True,
+    ) -> tuple[str, str]:
         """Verify attached GPU is G4/A100/H100 (and meets ``min_vram_gb``) via ``nvidia-smi``."""
         py = (
             "import subprocess; "
@@ -343,9 +397,13 @@ class ColabRunner:
         if float(min_vram_gb) > 0.0:
             vram_gb = parse_nvidia_smi_vram_gb(gpu_line)
             if vram_gb is not None and vram_gb < float(min_vram_gb):
-                self.stop_session(session)
+                if stop_on_low_vram:
+                    self.stop_session(session)
+                else:
+                    self._unregister_local_session(session)
                 raise ColabCapacityError(
-                    f"Assigned GPU {gpu_line!r} ({vram_gb:.1f} GB) is below required min_vram_gb={min_vram_gb:.0f} GB; stopped session."
+                    f"Assigned GPU {gpu_line!r} ({vram_gb:.1f} GB) is below required min_vram_gb={min_vram_gb:.0f} GB; "
+                    + ("stopped session." if stop_on_low_vram else "released local adoption.")
                 )
         return gpu_line, classify_gpu_tier(gpu_line)
 
@@ -373,6 +431,14 @@ class ColabRunner:
                 return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
             except (ColabSessionLostError, ColabCapacityError):
                 self.stop_session(session)
+
+        if self.adopt_existing_session(session, min_vram_gb=min_vram_gb):
+            try:
+                return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb, stop_on_low_vram=False)
+            except ColabSessionLostError:
+                self._unregister_local_session(session)
+            except ColabCapacityError:
+                pass
 
         candidates: list[tuple[str, bool]] = [(target, False)]
         if float(min_vram_gb) >= 75.0:

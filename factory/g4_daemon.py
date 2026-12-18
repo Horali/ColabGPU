@@ -35,6 +35,7 @@ class G4Daemon:
         idle_stop_min: float = 5.0,
         poll_seconds: float = 60.0,
         capacity_backoff_s: float = 180.0,
+        max_capacity_backoff_s: float = 900.0,
         feed_hook: bool = False,
         db: QueueDB | None = None,
         runner: ColabRunner | None = None,
@@ -49,6 +50,7 @@ class G4Daemon:
         self.idle_stop_seconds = max(0.0, float(idle_stop_min) * 60.0)
         self.poll_seconds = max(0.0, float(poll_seconds))
         self.capacity_backoff_seconds = max(0.0, float(capacity_backoff_s))
+        self.max_capacity_backoff_seconds = max(self.capacity_backoff_seconds, float(max_capacity_backoff_s))
         self.feed_hook = bool(feed_hook)
         self.db = db or QueueDB(DEFAULT_DB_PATH)
         self.logs_dir = Path(logs_dir)
@@ -183,7 +185,7 @@ class G4Daemon:
             self._teardown_vm("capacity_backoff")
             self.db.requeue_without_retry_penalty(job.id, error=str(exc), log_path=str(job_log))
             wait_s = (
-                min(900.0, self.capacity_backoff_seconds * (2 ** min(self._consecutive_capacity_waits, 3)))
+                min(self.max_capacity_backoff_seconds, self.capacity_backoff_seconds * (2 ** min(self._consecutive_capacity_waits, 3)))
                 if self.capacity_backoff_seconds > 0
                 else 0.0
             )
@@ -287,6 +289,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--cu-cap", type=float, default=DEFAULT_CU_CAP)
     parser.add_argument("--idle-stop-min", type=float, default=5.0)
     parser.add_argument("--poll-seconds", type=float, default=60.0)
+    parser.add_argument("--capacity-backoff-s", type=float, default=180.0)
+    parser.add_argument("--max-capacity-backoff-s", type=float, default=900.0)
     parser.add_argument("--feed-hook", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
@@ -298,6 +302,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cu_cap=args.cu_cap,
         idle_stop_min=args.idle_stop_min,
         poll_seconds=args.poll_seconds,
+        capacity_backoff_s=args.capacity_backoff_s,
+        max_capacity_backoff_s=args.max_capacity_backoff_s,
         feed_hook=args.feed_hook,
         db=QueueDB(args.db),
         catalog_path=args.catalog,

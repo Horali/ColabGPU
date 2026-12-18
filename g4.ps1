@@ -140,7 +140,9 @@ switch ($Action) {
                 "-m", "factory.g4_daemon",
                 "--worker-id", "$w",
                 "--cu-cap", "$CuCap",
-                "--idle-stop-min", "$IdleStopMin"
+                "--idle-stop-min", "$IdleStopMin",
+                "--capacity-backoff-s", "300",
+                "--max-capacity-backoff-s", "1800"
             )
             if (-not $NoFeedHook) {
                 $argList += "--feed-hook"

@@ -620,3 +620,47 @@ def test_min_vram_80gb_guard_and_two_worker_lane_affinity(tmp_path: Path) -> Non
     assert w2_first is not None and w2_first.name == "meta_light"
     assert w1_first is not None and w1_first.name == "m6_heavy"
     assert db_lane.claim_next_job(worker_id=2, prefer_low_vram_first=True) is None
+
+
+def test_adopt_live_chrome_session_and_safe_low_vram_unregister(tmp_path: Path) -> None:
+    # 1. Adopting a healthy Chrome G4 (96GB) skips `colab new` completely.
+    class AdoptG4Runner(RecordingWslRunner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            if len(cmd) > 1 and "colab_adopt.py" in cmd[1]:
+                self.calls.append(cmd)
+                if "--unregister" in cmd:
+                    return CommandResult(0, '{"unregistered": true}\n', "")
+                return CommandResult(
+                    0,
+                    '{"adopted": true, "already_owned": false, "endpoint": "gpu-g4-live", "accelerator": "G4", "machine_shape": "STANDARD"}\n',
+                    "",
+                )
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec = AdoptG4Runner(gpu_line="NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB")
+    runner = ColabRunner(worker_id=1, command_runner=rec, logs_dir=tmp_path / "logs")
+    line, tier = runner.ensure_session("g4_factory_w1", gpu="G4", min_vram_gb=75.0)
+    assert "RTX PRO 6000" in line and tier == "G4"
+    assert not any("new" in c for c in rec.calls)
+
+    # 2. If an adopted session only has 40GB (< 75GB), unregister locally WITHOUT calling `colab stop`, then fall through to `colab new`.
+    class Adopt40ThenH100Runner(AdoptG4Runner):
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new":
+                self.gpu_line = (
+                    "NVIDIA H100 80GB HBM3, 81559 MiB"
+                    if "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "H100"
+                    else "NVIDIA RTX PRO 6000 Blackwell, 97887 MiB"
+                )
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    rec2 = Adopt40ThenH100Runner(gpu_line="NVIDIA A100-SXM4-40GB, 40960 MiB")
+    runner2 = ColabRunner(worker_id=1, command_runner=rec2, logs_dir=tmp_path / "logs")
+    line2, tier2 = runner2.ensure_session("g4_factory_w1", gpu="G4", min_vram_gb=75.0)
+    assert tier2 == "G4"
+    assert any("--unregister" in c for c in rec2.calls)
+    assert not any("stop" in c for c in rec2.calls)
+    assert any("new" in c for c in rec2.calls)
