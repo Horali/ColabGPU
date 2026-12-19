@@ -101,7 +101,7 @@
       },
       "pip_packages": [],
       "download_map": {
-        "/content/drive/MyDrive/MetaculusBot_ML/exports/05_baserate_export_*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_r2_baserate"
+        "/content/drive/MyDrive/MetaculusBot_ML/exports/05_baserate/05_baserate_export_*.zip": "C:\\Users\\child\\PROJECTS\\ColabGPU\\outputs\\metaculus_r2_baserate"
       },
       "notes": "Round-2 roberta-large teacher + 5-seed bge-small base-rate distillation on 50k+ resolved binary questions."
     },

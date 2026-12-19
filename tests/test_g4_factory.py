@@ -940,3 +940,71 @@ def test_watchdog_ok_stall_and_summary(tmp_path: Path) -> None:
     summary = format_summary(log_path, since="01:00", now_fn=lambda: datetime(2026, 12, 19, 1, 22))
     assert "Checks: 5" in summary and "BAD=2" in summary
     assert len(summary.splitlines()) <= 15
+
+
+def test_chunked_upload_splits_retries_and_verifies_sha256(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import factory.colab_runner as cr
+
+    monkeypatch.setattr(cr, "CHUNK_UPLOAD_THRESHOLD_BYTES", 100)
+    monkeypatch.setattr(cr, "CHUNK_UPLOAD_SIZE_BYTES", 40)
+
+    payload = b"0123456789abcdef" * 8  # 128 bytes -> 4 parts (40, 40, 40, 8)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    src = tmp_path / "big_bundle.zip"
+    src.write_bytes(payload)
+
+    uploaded_parts: list[tuple[str, bytes]] = []
+    inline_scripts: list[str] = []
+    failed_once = {"done": False}
+
+    def fake_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        cmd = list(args)
+        subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+        if subcmd == "upload":
+            local_wsl = cmd[-2]
+            remote_dst = cmd[-1]
+            if remote_dst.endswith(".part0001") and not failed_once["done"]:
+                failed_once["done"] = True
+                return CommandResult(1, "", "TimeoutError: transient chunk failure")
+            local_win = cr.wsl_to_win_path(local_wsl)
+            uploaded_parts.append((remote_dst, local_win.read_bytes()))
+            return CommandResult(0, "[colab] Uploaded", "")
+        if subcmd == "exec":
+            script_win = cr.wsl_to_win_path(cmd[cmd.index("-f") + 1])
+            inline_scripts.append(script_win.read_text(encoding="utf-8"))
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    logs_dir = tmp_path / "logs"
+    runner = ColabRunner(worker_id=1, command_runner=fake_runner, logs_dir=logs_dir)
+    out = runner.upload_inputs("g4_factory_w1", [str(src)], remote_dir="/content/jobs/test_chunk")
+    assert out == ["/content/jobs/test_chunk/big_bundle.zip"]
+    assert failed_once["done"] is True
+    assert len(uploaded_parts) == 4
+    assert b"".join(data for _dst, data in uploaded_parts) == payload
+    assert [dst.rsplit(".", 1)[-1] for dst, _data in uploaded_parts] == ["part0000", "part0001", "part0002", "part0003"]
+    assert any(expected_sha in s and "unlink" in s for s in inline_scripts)
+    assert list(logs_dir.glob("chunk_*")) == []
+
+
+def test_release_kernel_vram_runs_cleanup_and_ignores_errors(tmp_path: Path) -> None:
+    scripts: list[str] = []
+
+    def ok_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        cmd = list(args)
+        if "-f" in cmd:
+            scripts.append(wsl_to_win_path(cmd[cmd.index("-f") + 1]).read_text(encoding="utf-8"))
+        return CommandResult(0, "", "")
+
+    runner = ColabRunner(worker_id=1, command_runner=ok_runner, logs_dir=tmp_path / "logs")
+    runner.release_kernel_vram("g4_factory_w1")
+    assert len(scripts) == 1
+    assert "gc.collect()" in scripts[0] and "torch.cuda.empty_cache()" in scripts[0]
+
+    def boom_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        return CommandResult(1, "", "RuntimeError: transient")
+
+    runner_err = ColabRunner(worker_id=1, command_runner=boom_runner, logs_dir=tmp_path / "logs")
+    runner_err.release_kernel_vram("g4_factory_w1")
+

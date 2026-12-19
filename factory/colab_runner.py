@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -21,6 +22,10 @@ WSL_DISTRO: str = "Ubuntu"
 WSL_ENV_SCRIPT: str = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env.sh"
 WSL_COLAB_PYTHON: str = "/home/horali/.local/share/uv/tools/google-colab-cli/bin/python3"
 WSL_ADOPT_SCRIPT: str = "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_adopt.py"
+
+CHUNK_UPLOAD_THRESHOLD_BYTES: int = 24 * 1024 * 1024
+CHUNK_UPLOAD_SIZE_BYTES: int = 16 * 1024 * 1024
+CHUNK_UPLOAD_MAX_RETRIES: int = 3
 
 GPU_CU_RATES: dict[str, float] = {
     "G4": 12.35,
@@ -620,12 +625,16 @@ class ColabRunner:
         for item in targets:
             if item.is_file():
                 remote_target = f"{remote_dir.rstrip('/')}/{item.name}"
-                self._invoke(
-                    ["upload", "-s", session, win_to_wsl_path(item), remote_target],
-                    use_worker_config=True,
-                    timeout_s=1800.0,
-                    check=True,
-                )
+                file_size = item.stat().st_size
+                if file_size > CHUNK_UPLOAD_THRESHOLD_BYTES:
+                    self._upload_file_chunked(item, session, remote_dir=remote_dir, remote_target=remote_target)
+                else:
+                    self._invoke(
+                        ["upload", "-s", session, win_to_wsl_path(item), remote_target],
+                        use_worker_config=True,
+                        timeout_s=1800.0,
+                        check=True,
+                    )
                 uploaded.append(remote_target)
                 if drive_root_rel and item.suffix.lower() == ".zip":
                     bundles_dest = f"/content/drive/MyDrive/{drive_root_rel.strip('/')}/bundles/{item.name}"
@@ -671,6 +680,103 @@ class ColabRunner:
                 finally:
                     zip_local.unlink(missing_ok=True)
         return uploaded
+
+    def _upload_file_chunked(
+        self,
+        item: Path,
+        session: str,
+        *,
+        remote_dir: str,
+        remote_target: str,
+    ) -> None:
+        """Split a large file into ``.partXXXX`` chunks, upload with retries, and verify SHA-256 on the VM."""
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"chunk_{item.stem}_", dir=self.logs_dir))
+        part_remotes: list[str] = []
+        hasher = hashlib.sha256()
+        try:
+            part_locals: list[Path] = []
+            with item.open("rb") as src:
+                idx = 0
+                while True:
+                    chunk = src.read(CHUNK_UPLOAD_SIZE_BYTES)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    part_local = tmp_dir / f"{item.name}.part{idx:04d}"
+                    part_local.write_bytes(chunk)
+                    part_locals.append(part_local)
+                    part_remotes.append(f"{remote_dir.rstrip('/')}/.{item.name}.part{idx:04d}")
+                    idx += 1
+            expected_sha = hasher.hexdigest()
+
+            for part_local, part_remote in zip(part_locals, part_remotes):
+                last_exc: Exception | None = None
+                for attempt in range(1, CHUNK_UPLOAD_MAX_RETRIES + 1):
+                    try:
+                        self._invoke(
+                            ["upload", "-s", session, win_to_wsl_path(part_local), part_remote],
+                            use_worker_config=True,
+                            timeout_s=600.0,
+                            check=True,
+                        )
+                        last_exc = None
+                        break
+                    except (ColabAuthError, ColabSessionLostError):
+                        raise
+                    except ColabRunnerError as exc:
+                        last_exc = exc
+                        if attempt < CHUNK_UPLOAD_MAX_RETRIES:
+                            continue
+                        raise
+                if last_exc is not None:
+                    raise last_exc
+
+            reassemble_code = (
+                "import hashlib, pathlib\n"
+                f"parts = {part_remotes!r}\n"
+                f"dst = pathlib.Path({remote_target!r})\n"
+                "dst.parent.mkdir(parents=True, exist_ok=True)\n"
+                "h = hashlib.sha256()\n"
+                "try:\n"
+                "    with dst.open('wb') as out:\n"
+                "        for rp in parts:\n"
+                "            pp = pathlib.Path(rp)\n"
+                "            with pp.open('rb') as inp:\n"
+                "                while True:\n"
+                "                    buf = inp.read(1024 * 1024)\n"
+                "                    if not buf:\n"
+                "                        break\n"
+                "                    h.update(buf)\n"
+                "                    out.write(buf)\n"
+                "    actual = h.hexdigest()\n"
+                f"    if actual != {expected_sha!r}:\n"
+                "        dst.unlink(missing_ok=True)\n"
+                f"        raise RuntimeError(f'SHA-256 mismatch for {{dst}}: {{actual}} != {{{expected_sha!r}}}')\n"
+                "finally:\n"
+                "    for rp in parts:\n"
+                "        pathlib.Path(rp).unlink(missing_ok=True)\n"
+            )
+            self._exec_inline(session, reassemble_code, timeout_s=300.0)
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def release_kernel_vram(self, session: str) -> None:
+        """Best-effort release of cached CUDA memory inside ``session`` after a job finishes."""
+        code = (
+            "import gc\n"
+            "gc.collect()\n"
+            "try:\n"
+            "    import torch\n"
+            "    if torch.cuda.is_available():\n"
+            "        torch.cuda.empty_cache()\n"
+            "except Exception:\n"
+            "    pass\n"
+        )
+        try:
+            self._exec_inline(session, code, timeout_s=30.0)
+        except Exception:
+            pass
 
     def install_packages(self, session: str, packages: Sequence[str]) -> None:
         """Install optional pip packages on the remote VM."""

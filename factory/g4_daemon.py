@@ -195,6 +195,10 @@ class G4Daemon:
                 if slot_idx > 0 and self.pack_stagger_s > 0.0:
                     self._sleep(slot_idx * self.pack_stagger_s)
                 slot_log, downloaded = self._run_job_body(slot_job, slot_runner, slot_session)
+                try:
+                    slot_runner.release_kernel_vram(slot_session)
+                except Exception as vram_exc:
+                    self._log(f"Warning during release_kernel_vram for '{slot_job.name}': {vram_exc}")
                 return slot_job, slot_log, downloaded, None
             except Exception as exc:
                 return slot_job, slot_log, None, exc
@@ -314,6 +318,10 @@ class G4Daemon:
                 return
 
             job_log, downloaded = self._run_job_body(job, self.runner, self.session_name)
+            try:
+                self.runner.release_kernel_vram(self.session_name)
+            except Exception as vram_exc:
+                self._log(f"Warning during release_kernel_vram for '{job.name}': {vram_exc}")
             elapsed_s = max(0.0, self._clock() - t_start)
             cu_burn = estimate_cu_burn(gpu_tier, elapsed_s)
             self.db.record_session_cu(
