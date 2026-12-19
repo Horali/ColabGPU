@@ -26,7 +26,7 @@ from factory.colab_runner import (
     win_to_wsl_path,
     wsl_to_win_path,
 )
-from factory.data_feeder import DEFAULT_CATALOG_PATH, inspect_or_feed, load_catalog
+from factory.data_feeder import DEFAULT_CATALOG_PATH, inspect_or_feed, load_catalog, refill_queue
 from factory.g4_daemon import G4Daemon
 from factory.queue_db import QueueDB
 
@@ -1116,5 +1116,69 @@ def test_real_auth_and_session_lost_errors_still_match() -> None:
         )
         with pytest.raises(ColabSessionLostError):
             r._invoke(["exec", "-s", "g4_factory_w1", "-f", "/tmp/a.ipynb"], timeout_s=30.0)
+
+
+def test_data_feeder_skips_failed_and_cancelled_by_default(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    script = repo / "train.py"
+    script.write_text("print('ok')\n", encoding="utf-8")
+    bundle = repo / "job_bundle_1.zip"
+    bundle.write_bytes(b"zip")
+
+    cat_path = tmp_path / "catalog.json"
+    cat_path.write_text(
+        json.dumps(
+            {
+                "pipelines": [
+                    {
+                        "name": "fail_job",
+                        "project": "Test",
+                        "priority": 10,
+                        "gpu": "G4",
+                        "repo_candidates": [str(repo)],
+                        "script_rel": "train.py",
+                        "bundle_glob": "job_bundle_*.zip",
+                        "enabled": True,
+                    },
+                    {
+                        "name": "cancel_job",
+                        "project": "Test",
+                        "priority": 20,
+                        "gpu": "G4",
+                        "repo_candidates": [str(repo)],
+                        "script_rel": "train.py",
+                        "bundle_glob": "job_bundle_*.zip",
+                        "enabled": True,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    db = QueueDB(tmp_path / "q.sqlite3")
+    db.init_db()
+    first = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False)
+    assert [r.state for r in first] == ["enqueued", "enqueued"]
+
+    j_fail = db.claim_next_job(worker_id=1)
+    assert j_fail is not None and j_fail.name == "fail_job"
+    db.mark_failed_or_retry(j_fail.id, error="boom", retryable=False)
+    j_cancel = db.get_job("cancel_job")
+    assert j_cancel is not None
+    assert db.cancel_job("cancel_job") is True
+
+    # Default refill_queue must NOT re-enqueue failed or cancelled jobs.
+    refill = refill_queue(db=db, catalog_path=cat_path)
+    states = {r.name: r.state for r in refill}
+    assert states == {"fail_job": "already_failed", "cancel_job": "already_cancelled"}
+    assert db.get_job("fail_job").status == "failed"
+    assert db.get_job("cancel_job").status == "cancelled"
+
+    # Explicit include_failed=True re-enqueues failed/cancelled jobs when requested.
+    retried = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False, include_failed=True)
+    assert {r.name: r.state for r in retried} == {"fail_job": "enqueued", "cancel_job": "enqueued"}
+    assert db.get_job("fail_job").status == "pending"
 
 

@@ -97,6 +97,7 @@ def inspect_or_feed(
     catalog_path: str | Path = DEFAULT_CATALOG_PATH,
     dry_run: bool = True,
     prep_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    include_failed: bool = False,
 ) -> list[FeedReportItem]:
     """Evaluate all permanent-value catalog pipelines and enqueue ready ones when ``dry_run=False``."""
     queue_db = db or QueueDB(DEFAULT_DB_PATH)
@@ -118,7 +119,12 @@ def inspect_or_feed(
             continue
 
         existing = queue_db.get_job(name)
-        if existing is not None and existing.status in ("pending", "running", "done"):
+        skip_statuses = (
+            ("pending", "running", "done")
+            if include_failed
+            else ("pending", "running", "done", "failed", "cancelled")
+        )
+        if existing is not None and existing.status in skip_statuses:
             results.append(
                 FeedReportItem(
                     name,
@@ -252,6 +258,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
     parser.add_argument("--dry-run", action="store_true", help="Inspect readiness without running prep or enqueuing")
     parser.add_argument("--enqueue", action="store_true", help="Run safe local prep and enqueue ready jobs")
+    parser.add_argument("--retry-failed", action="store_true", help="Re-enqueue previously failed or cancelled jobs")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 
@@ -260,6 +267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         db=QueueDB(args.db),
         catalog_path=args.catalog,
         dry_run=dry_run,
+        include_failed=bool(args.retry_failed),
     )
     if args.json:
         print(json.dumps([item.__dict__ for item in items], indent=2))
