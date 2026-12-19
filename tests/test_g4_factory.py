@@ -1489,4 +1489,105 @@ def test_ensure_session_h100_priority_and_vram_guard(tmp_path: Path) -> None:
     assert not any("new" in c for c in r4.calls)
 
 
+def test_concurrent_cpu_runner_isolation_and_guaranteed_teardown(tmp_path: Path) -> None:
+    from factory.cpu_runner import CPU_WORKER_CONFIG_WSL, DEFAULT_CPU_SESSION, run_concurrent_cpu_job
+
+    script = tmp_path / "cpu_job.py"
+    script.write_text("print('cpu ok')\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    class FakeCpuRunner:
+        def __init__(self, *, spec_line: str = "cpus=8 ram_gib=51.00", exec_rc: int = 0) -> None:
+            self.spec_line = spec_line
+            self.exec_rc = exec_rc
+            self.calls: list[list[str]] = []
+
+        def __call__(
+            self,
+            args: Sequence[str],
+            *,
+            timeout_s: float | None = None,
+            log_file: Path | None = None,
+        ) -> CommandResult:
+            cmd = list(args)
+            self.calls.append(cmd)
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            if subcmd == "new":
+                return CommandResult(0, "Session READY.", "")
+            if subcmd == "exec":
+                f_idx = cmd.index("-f") + 1
+                content = wsl_to_win_path(cmd[f_idx]).read_text(encoding="utf-8")
+                if "MemTotal:" in content:
+                    return CommandResult(0, self.spec_line + "\n", "")
+                if "__DL_JSON__" in content:
+                    return CommandResult(0, '__DL_JSON__{"/content/out/r.json": ["/content/out/r.json"]}\n', "")
+                if "cpu_job.py" in cmd[f_idx]:
+                    if self.exec_rc != 0:
+                        return CommandResult(self.exec_rc, "", "RuntimeError: simulated cpu failure")
+                    return CommandResult(0, "cpu ok\n", "")
+                return CommandResult(0, "ok\n", "")
+            if subcmd == "download":
+                return CommandResult(0, "downloaded", "")
+            if subcmd == "stop":
+                return CommandResult(0, "stopped", "")
+            return CommandResult(0, "", "")
+
+    # 1. Happy path: isolated config, high-mem CPU new (no --gpu), download, stop only CPU session.
+    r_ok = FakeCpuRunner()
+    res = run_concurrent_cpu_job(
+        name="dc2_cpu_test",
+        script_path=script,
+        download_map={"/content/out/r.json": str(out_dir)},
+        logs_dir=tmp_path / "logs1",
+        command_runner=r_ok,
+    )
+    assert res["ok"] is True and res["cpus"] == 8 and res["ram_gib"] == pytest.approx(51.0)
+    assert res["downloaded"] == [str(out_dir / "r.json")]
+    assert all(c[1] == "--config" and c[2] == CPU_WORKER_CONFIG_WSL for c in r_ok.calls)
+    assert all("worker_1.json" not in " ".join(c) for c in r_ok.calls)
+    new_cmd = next(c for c in r_ok.calls if c[3] == "new")
+    assert "--high-mem" in new_cmd and "--gpu" not in new_cmd
+    stop_cmds = [c for c in r_ok.calls if c[3] == "stop"]
+    assert len(stop_cmds) == 1 and stop_cmds[0][-2:] == ["-s", DEFAULT_CPU_SESSION]
+    assert "--all" not in stop_cmds[0]
+
+    # 2. Exec error path: raises AND finally still stops only CPU session.
+    r_err = FakeCpuRunner(exec_rc=1)
+    with pytest.raises(ColabRunnerError):
+        run_concurrent_cpu_job(
+            name="dc2_cpu_fail",
+            script_path=script,
+            logs_dir=tmp_path / "logs2",
+            command_runner=r_err,
+        )
+    stop_err = [c for c in r_err.calls if c[3] == "stop"]
+    assert len(stop_err) == 1 and stop_err[0][-2:] == ["-s", DEFAULT_CPU_SESSION]
+
+    # 3. Low-RAM path: raises AND finally still stops only CPU session.
+    r_low = FakeCpuRunner(spec_line="cpus=2 ram_gib=12.60")
+    with pytest.raises(ColabRunnerError, match="below required"):
+        run_concurrent_cpu_job(
+            name="dc2_cpu_low",
+            script_path=script,
+            min_ram_gb=32.0,
+            logs_dir=tmp_path / "logs3",
+            command_runner=r_low,
+        )
+    stop_low = [c for c in r_low.calls if c[3] == "stop"]
+    assert len(stop_low) == 1 and stop_low[0][-2:] == ["-s", DEFAULT_CPU_SESSION]
+
+    # 4. Config safety guard: refuses worker_1.json immediately with zero commands run.
+    r_guard = FakeCpuRunner()
+    with pytest.raises(ValueError, match="Refusing non-isolated"):
+        run_concurrent_cpu_job(
+            name="dc2_bad_cfg",
+            script_path=script,
+            config_path_wsl="/home/horali/.config/colab-cli/worker_1.json",
+            logs_dir=tmp_path / "logs4",
+            command_runner=r_guard,
+        )
+    assert r_guard.calls == []
+
+
+
 

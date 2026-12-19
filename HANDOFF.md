@@ -34,6 +34,7 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 - Warm-VM runs leaked `Qwen3-Omni` VRAM (`61,292 MiB`) in idle kernels; commit `226e369` adds best-effort `release_kernel_vram()`.
 - High-RAM CPU concurrency works alongside live `G4` (`2026-12-20` probe): `colab new -s cpu_probe --high-mem` returned `READY` (`8` CPUs, `51.0 GiB` RAM, `+0.26 CU/hr`, `Active assignments: 2`); probe stopped cleanly back to `1` assignment (`12.35 CU/hr`).
 - `H100`-first priority (`--prefer-h100`, default on in `g4.ps1 start`, opt out with `-NoPreferH100`) orders `< 75 GB` jobs `H100 -> G4 -> A100 High-RAM -> A100` while keeping `>= 75 GB` jobs (e.g. `ClipMaker`) `G4`-first. Takes effect on next clean `Worker 1` restart.
+- Isolated concurrent High-RAM CPU sidecar runner (`.\g4.ps1 run-cpu` / `factory/cpu_runner.py`) runs CPU jobs alongside `G4` using `cpu_worker.json` only and always stops only its own CPU session in `finally`.
 
 ## Active tasks
 - [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.

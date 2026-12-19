@@ -12,7 +12,7 @@
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("auth", "whoami", "usage", "status", "watch", "enqueue", "cancel", "feed", "start", "stop")]
+    [ValidateSet("auth", "whoami", "usage", "status", "watch", "enqueue", "cancel", "feed", "start", "stop", "run-cpu")]
     [string]$Action = "status",
 
     [switch]$DryRun,
@@ -124,6 +124,12 @@ switch ($Action) {
 
     "cancel" {
         $pyArgs = @("-m", "factory.cli", "cancel") + $ExtraArgs
+        $rc = Invoke-FactoryPy $pyArgs
+        exit $rc
+    }
+
+    "run-cpu" {
+        $pyArgs = @("-m", "factory.cpu_runner") + $ExtraArgs
         $rc = Invoke-FactoryPy $pyArgs
         exit $rc
     }
