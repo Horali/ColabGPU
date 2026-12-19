@@ -50,6 +50,17 @@ _EPOCH_RE = re.compile(r"(?:\bEpoch\s+|\bep=)(\d+)\s*/\s*(\d+)", re.I)
 _CU_PROGRESS_RE = re.compile(r"\[CU Progress\][^\r\n]*?progress=([0-9]+(?:\.[0-9]+)?)%", re.I)
 _CPU_ENV_RE = re.compile(r"\[env\]\s+DC2_MODE=(\S+).*?cpus=(\d+)", re.I)
 _CPU_SPEC_RE = re.compile(r"cpus\s*=\s*(\d+)\s+ram_gib\s*=\s*(\d+(?:\.\d+)?)", re.I)
+_CPU_READY_RE = re.compile(r"CPU runtime ready:\s*cpus=(\d+)\s+ram_gib=([0-9]+(?:\.[0-9]+)?)", re.I)
+_CPU_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]", re.M)
+_CPU_UPLOAD_RE = re.compile(r"Uploading\s+(\S+)\s+\(([0-9,]+)\s+bytes\)", re.I)
+_CPU_LAUNCHED_RE = re.compile(r"Detached training started cleanly:\s*pid=(\d+)", re.I)
+_CPU_STATUS_RE = re.compile(
+    r"\[status\]\s+pid=(\d+)\s+alive=(True|False)\s+rc=(\S+)\s+log=(\d+)/(\d+)B\s+"
+    r"load1=([0-9.]+|None)\s+mem_avail=([0-9.]+|None)GiB\s+elapsed=([0-9.]+)m",
+    re.I,
+)
+_FAMILY_FRAC_RE = re.compile(r"(?:\[family\s+|\bfamily\s+)(\d+)\s*/\s*(\d+)", re.I)
+_FAMILY_NAME_RE = re.compile(r"(?:Running family|Training family|\[family\])\s+([a-zA-Z0-9_.-]+)", re.I)
 
 _ERROR_LINE_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(RuntimeError:\s*.+)$"),
@@ -757,9 +768,26 @@ def extract_export_summary(
     }
 
 
+def infer_project_from_job_name(job_name: str) -> str:
+    """Infer a project label for sidecar jobs that do not live in the SQLite queue."""
+    low = (job_name or "").lower()
+    if "dc2" in low or "datacrunch" in low or "crunch" in low:
+        return "CrunchDAO"
+    if "quantbot" in low or "qb_" in low or "deeplob" in low:
+        return "QuantBot"
+    if "clipmaker" in low or "m6_" in low:
+        return "ClipMaker"
+    if "metaculus" in low:
+        return "MetaculusBot"
+    return "CPU Sidecar"
+
+
 def parse_cpu_sidecar_log_specs(log_text: str) -> dict[str, Any]:
     """Extract CPU count / mode / RAM metadata from a CPU sidecar job log."""
     info: dict[str, Any] = {}
+    if m := list(_CPU_READY_RE.finditer(log_text or "")):
+        info["cpus"] = int(m[-1].group(1))
+        info["ram_gb"] = float(m[-1].group(2))
     if m := list(_CPU_ENV_RE.finditer(log_text or "")):
         info["mode"] = m[-1].group(1)
         info["cpus"] = int(m[-1].group(2))
@@ -767,6 +795,278 @@ def parse_cpu_sidecar_log_specs(log_text: str) -> dict[str, Any]:
         info["cpus"] = int(m[-1].group(1))
         info["ram_gb"] = float(m[-1].group(2))
     return info
+
+
+def parse_cpu_sidecar_job(
+    log_text: str,
+    *,
+    job_name: str,
+    active: bool,
+    default_cpus: int = 8,
+    default_ram_gb: float = 51.0,
+    upload_chunk_progress: tuple[int, int] | None = None,
+    now_utc: datetime | None = None,
+    max_hours: float = 3.0,
+) -> dict[str, Any]:
+    """Parse live CPU sidecar driver logs into telemetry and hero-card progress."""
+    text = log_text or ""
+    specs = parse_cpu_sidecar_log_specs(text)
+    cpus = int(specs.get("cpus") or default_cpus or 8)
+    ram_gb = float(specs.get("ram_gb") or default_ram_gb or 51.0)
+    project = infer_project_from_job_name(job_name)
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    ts_matches = _CPU_LOG_TS_RE.findall(text)
+    started_at_iso: str | None = None
+    elapsed_h = 0.0
+    if ts_matches:
+        start_dt = parse_iso_utc(ts_matches[0])
+        if start_dt is not None:
+            started_at_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if active:
+                elapsed_h = max(0.0, (now - start_dt).total_seconds() / 3600.0)
+
+    bundle_name: str | None = None
+    bundle_bytes: int | None = None
+    if um := list(_CPU_UPLOAD_RE.finditer(text)):
+        bundle_name = um[-1].group(1)
+        try:
+            bundle_bytes = int(um[-1].group(2).replace(",", ""))
+        except ValueError:
+            bundle_bytes = None
+
+    upload_complete = "Bundle upload complete" in text or "[bundle] Verified and extracted" in text
+    has_training_done = "Training finished rc=0" in text
+    has_summary_json = "SUMMARY_JSON:" in text
+    lm = list(_CPU_LAUNCHED_RE.finditer(text))
+    remote_pid = int(lm[-1].group(1)) if lm else None
+
+    remote_alive: bool | None = None
+    remote_rc: int | None = None
+    load1: float | None = None
+    cpu_pct: float | None = None
+    mem_avail_gb: float | None = None
+    ram_used_gb: float | None = None
+    ram_pct: float | None = None
+    status_elapsed_h = 0.0
+    log_offset = 0
+    log_total_bytes = 0
+
+    sm = list(_CPU_STATUS_RE.finditer(text))
+    if sm:
+        last_s = sm[-1]
+        remote_pid = int(last_s.group(1))
+        remote_alive = last_s.group(2).lower() == "true"
+        rc_raw = last_s.group(3)
+        if rc_raw != "None":
+            try:
+                remote_rc = int(rc_raw)
+            except ValueError:
+                remote_rc = None
+        log_offset = int(last_s.group(4))
+        log_total_bytes = int(last_s.group(5))
+        if last_s.group(6) != "None":
+            load1 = float(last_s.group(6))
+            cpu_pct = round(min(100.0, (load1 / max(1, cpus)) * 100.0), 1)
+        if last_s.group(7) != "None":
+            mem_avail_gb = float(last_s.group(7))
+            ram_used_gb = round(max(0.0, ram_gb - mem_avail_gb), 2)
+            ram_pct = round(min(100.0, (ram_used_gb / max(0.1, ram_gb)) * 100.0), 1)
+        status_elapsed_h = float(last_s.group(8)) / 60.0
+
+    elapsed_h = max(elapsed_h, status_elapsed_h)
+    est_cu = elapsed_h * CPU_HIGHRAM_CU_RATE
+
+    upload_done: int | None = None
+    upload_total: int | None = None
+    is_uploading = bool(bundle_name and not upload_complete and remote_pid is None and not sm and not has_summary_json)
+
+    # Determine phase & progress payload matching SQLite active job schema
+    sub_details: list[str] = []
+    source = "time"
+    unit: str | None = "hours"
+    current: float | None = round(elapsed_h, 2)
+    total: float | None = float(max_hours)
+    percent = 0.0
+    rate_per_hr: float | None = None
+    rate_eta_h: float | None = None
+    eta_h: float | None = None
+    eta_note = ""
+    phase = "Standby" if not active else "Running"
+    label = "—"
+    cell_name: str | None = None
+
+    if has_summary_json:
+        phase = "Completed"
+        source = "done"
+        unit = "%"
+        current, total, percent = 100.0, 100.0, 100.0
+        eta_h, eta_note = 0.0, "completed"
+        label = "Completed (100.0%)"
+    elif has_training_done:
+        phase = "Finalizing & Downloading Exports"
+        source = "finalize"
+        unit = "%"
+        current, total, percent = 98.0, 100.0, 98.0
+        eta_h, eta_note = 0.05, "downloading artifacts"
+        label = "Downloading outputs (98.0%)"
+    elif is_uploading:
+        phase = "Uploading Bundle to Colab"
+        source = "upload"
+        if bundle_name:
+            b_size = f" ({format_bytes(bundle_bytes)})" if bundle_bytes else ""
+            sub_details.append(f"bundle={bundle_name}{b_size}")
+        if upload_chunk_progress and upload_chunk_progress[1] > 0:
+            upload_done = min(int(upload_chunk_progress[0]), int(upload_chunk_progress[1]))
+            upload_total = int(upload_chunk_progress[1])
+            unit = "chunks"
+            current = float(upload_done)
+            total = float(upload_total)
+            percent = round(min(99.5, (upload_done / upload_total) * 100.0), 1)
+            label = f"{upload_done:,} / {upload_total:,} upload chunks ({percent:.1f}%)"
+            sub_details.append(f"{upload_done}/{upload_total} parts")
+            if active and elapsed_h > 0.005 and upload_done > 0:
+                rate_per_hr = upload_done / elapsed_h
+                if rate_per_hr > 0.0 and upload_total > upload_done:
+                    rate_eta_h = (upload_total - upload_done) / rate_per_hr
+                    eta_h = rate_eta_h
+                    eta_note = f"at {rate_per_hr:,.0f} chunks/hr"
+        else:
+            unit = "hours"
+            b_size = f" ({format_bytes(bundle_bytes)})" if bundle_bytes else ""
+            label = f"Uploading {bundle_name}{b_size}"
+            percent = min(90.0, (elapsed_h / 0.5) * 100.0) if elapsed_h > 0 else 5.0
+            eta_note = "waiting for upload chunk count"
+    elif remote_pid is not None or sm:
+        # Check if training stdout already emitted structured progress markers
+        base_prog = parse_job_progress(
+            text,
+            {},
+            max_hours=max_hours,
+            total_elapsed_h=elapsed_h,
+            attempt_elapsed_h=elapsed_h,
+            status="running" if active else "done",
+        )
+        fam_frac = list(_FAMILY_FRAC_RE.finditer(text))
+        fam_names = list(_FAMILY_NAME_RE.finditer(text))
+        if fam_names:
+            cell_name = fam_names[-1].group(1)
+
+        if base_prog["source"] in ("tier2_clips", "optuna", "splits", "folds", "epochs", "cu_progress"):
+            source = str(base_prog["source"])
+            unit = base_prog["unit"]
+            current = base_prog["current"]
+            total = base_prog["total"]
+            percent = float(base_prog["percent"])
+            label = str(base_prog["label"])
+            phase = f"Remote CPU Training · {base_prog['phase']}"
+            rate_per_hr = base_prog["rate_per_hr"]
+            rate_eta_h = base_prog["rate_eta_h"]
+            eta_h = base_prog["eta_h"]
+            eta_note = str(base_prog["eta_note"])
+        elif fam_frac:
+            f_cur = int(fam_frac[-1].group(1))
+            f_tot = int(fam_frac[-1].group(2))
+            source = "families"
+            unit = "families"
+            current, total = float(f_cur), float(f_tot)
+            percent = round(min(100.0, (f_cur / max(1, f_tot)) * 100.0), 1)
+            label = f"Family {f_cur} / {f_tot} ({percent:.1f}%)"
+            phase = f"Remote CPU Training · Family {f_cur}/{f_tot}"
+            if active and elapsed_h > 0.01 and f_cur > 0 and f_tot > f_cur:
+                rate_per_hr = f_cur / elapsed_h
+                rate_eta_h = (f_tot - f_cur) / rate_per_hr
+                eta_h = rate_eta_h
+                eta_note = f"at {rate_per_hr:.1f} families/hr"
+        else:
+            phase = f"Remote CPU Training · pid {remote_pid}" if remote_pid else "Remote CPU Training"
+            source = "time"
+            unit = "hours"
+            current = round(elapsed_h, 2)
+            total = float(max_hours)
+            percent = round(min(99.0, (elapsed_h / max(0.1, max_hours)) * 100.0), 1)
+            label = f"{elapsed_h:.1f}h / {max_hours:g}h ({percent:.1f}%)"
+            eta_h = max(0.0, max_hours - elapsed_h)
+            eta_note = f"to {max_hours:g}h cap" + (f" · load1={load1:.2f}" if load1 is not None else "")
+
+        if remote_pid is not None:
+            sub_details.append(f"pid={remote_pid}")
+        if load1 is not None:
+            sub_details.append(f"load1={load1:.2f}/{cpus}")
+        if mem_avail_gb is not None:
+            sub_details.append(f"mem_avail={mem_avail_gb:.1f} GiB")
+        if log_total_bytes > 0:
+            sub_details.append(f"log={format_bytes(log_total_bytes)}")
+    elif upload_complete:
+        phase = "Verifying SHA-256 & Launching Training"
+        source = "setup"
+        unit = "%"
+        current, total, percent = 5.0, 100.0, 5.0
+        label = "Verifying bundle & installing packages"
+        if bundle_name:
+            sub_details.append(f"bundle={bundle_name}")
+        eta_note = "starting remote nohup"
+    elif active:
+        phase = "Provisioning High-RAM CPU Runtime"
+        source = "setup"
+        unit = "%"
+        current, total, percent = 2.0, 100.0, 2.0
+        label = "Initializing runtime"
+
+    cap_remaining_h = max(0.0, max_hours - elapsed_h) if active and max_hours > 0 else None
+    recent_error = _find_recent_error(text.splitlines()) if (active or not has_summary_json) else None
+
+    return {
+        "job_name": job_name,
+        "project": project,
+        "active": active,
+        "cpus": cpus,
+        "ram_gb": round(ram_gb, 1),
+        "ram_used_gb": ram_used_gb,
+        "ram_avail_gb": round(mem_avail_gb, 1) if mem_avail_gb is not None else None,
+        "ram_pct": ram_pct,
+        "load1": round(load1, 2) if load1 is not None else None,
+        "cpu_pct": cpu_pct,
+        "remote_pid": remote_pid,
+        "remote_alive": remote_alive,
+        "remote_rc": remote_rc,
+        "started_at": started_at_iso,
+        "elapsed_h": round(elapsed_h, 2),
+        "est_cu": round(est_cu, 3),
+        "phase": phase,
+        "bundle_name": bundle_name,
+        "bundle_bytes": bundle_bytes,
+        "upload_done": upload_done,
+        "upload_total": upload_total,
+        "is_uploading": is_uploading,
+        "mode": specs.get("mode"),
+        "progress": {
+            "phase": phase,
+            "source": source,
+            "unit": unit,
+            "current": current,
+            "total": total,
+            "percent": round(percent, 1),
+            "label": label,
+            "sub_details": sub_details,
+            "cell_current": None,
+            "cell_total": None,
+            "cell_name": cell_name,
+            "total_elapsed_h": round(elapsed_h, 2),
+            "attempt_elapsed_h": round(elapsed_h, 2),
+            "eta_h": round(eta_h, 2) if eta_h is not None else None,
+            "rate_eta_h": round(rate_eta_h, 2) if rate_eta_h is not None else None,
+            "cap_remaining_h": round(cap_remaining_h, 2) if cap_remaining_h is not None else None,
+            "phase_cap_h": None,
+            "job_cap_h": float(max_hours),
+            "eta_note": eta_note,
+            "rate_per_hr": round(rate_per_hr, 1) if rate_per_hr is not None else None,
+            "from_prior_slice": False,
+            "recent_error": recent_error,
+        },
+    }
 
 
 def extract_milestones(
@@ -906,10 +1206,26 @@ def extract_milestones(
                 "cpu",
                 "CPU",
                 f"Sidecar {cpu_log_name}",
-                f"mode={specs.get('mode', 'cpu_highram')} · cpus={specs.get('cpus', 8)}",
+                f"cpus={specs.get('cpus', 8)} · ram={specs.get('ram_gb', 51.0):.1f} GiB",
                 job=cpu_log_name,
                 dedupe=f"cpu:{cpu_log_name}",
             )
+        for ln in cpu_log_tail.splitlines()[-60:]:
+            clean = ln.strip()
+            ts_m = _CPU_LOG_TS_RE.match(clean)
+            ts = ts_m.group(1) if ts_m else ""
+            if "Uploading " in clean:
+                _push(ts, "cpu", "UPLOAD", f"{cpu_log_name}: uploading bundle", clean[len(ts) + 2 :].strip() if ts else clean, job=cpu_log_name, dedupe=f"cpu_up:{cpu_log_name}")
+            elif "Bundle upload complete" in clean:
+                _push(ts, "cpu", "CPU", f"{cpu_log_name}: upload complete", "Verifying SHA-256 and starting remote nohup", job=cpu_log_name, dedupe=f"cpu_updone:{cpu_log_name}")
+            elif "Detached training started cleanly:" in clean:
+                _push(ts, "cell", "START", f"{cpu_log_name}: training started", clean[len(ts) + 2 :].strip() if ts else clean, job=cpu_log_name, dedupe=f"cpu_start:{cpu_log_name}")
+            elif "[status]" in clean:
+                _push(ts, "progress", "CPU", f"{cpu_log_name}: status", clean.split("[status]", 1)[1].strip(), job=cpu_log_name, dedupe=f"cpu_st:{cpu_log_name}:{ts}")
+            elif "Training finished rc=0" in clean:
+                _push(ts, "export", "DONE", f"{cpu_log_name}: training finished", "Downloading outputs", job=cpu_log_name, dedupe=f"cpu_done:{cpu_log_name}")
+            elif "SUMMARY_JSON:" in clean:
+                _push(ts, "export", "EXPORT", f"{cpu_log_name}: export verified", "CPU sidecar completed", job=cpu_log_name, dedupe=f"cpu_sum:{cpu_log_name}")
 
     # 5. Watchdog status transitions (last 80 rows)
     prev_status: str | None = None

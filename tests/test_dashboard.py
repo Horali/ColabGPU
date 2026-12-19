@@ -29,6 +29,7 @@ from factory.dashboard.parsers import (
     extract_export_summary,
     extract_milestones,
     parse_colab_sessions_output,
+    parse_cpu_sidecar_job,
     parse_job_progress,
     parse_watchdog_line,
     parse_watchdog_log,
@@ -342,6 +343,101 @@ def test_wsl_poller_fallback_and_throttle(tmp_path: Path) -> None:
     assert snap["cu"]["source"] == "watchdog"
     assert snap["cu"]["balance"] == 1983.31
     assert len(snap["sessions"]) == 1 and snap["sessions"][0]["from_watchdog"] is True
+
+
+@pytest.mark.parametrize("age,stalls,vram,expected", [
+    (2, 0, 89829, True), (16, 0, 89829, False),
+    (2, 1, 89829, False), (2, 0, 10240, False),
+])
+def test_detached_requires_recent_kernel_evidence(tmp_path, age, stalls, vram, expected):
+    root = _make_synthetic_factory(tmp_path)
+    job = "clipmaker_wave4_m6_vision"
+    (root / "logs" / f"job_{job}.log").write_text("RuntimeError: Connection was lost.\n")
+    (root / "logs" / "watchdog.log").write_text(
+        f"2026-12-20 05:00 BAD LOG:Traceback | job={job} | gpu=91% {vram}/97887MiB 193W | stalls={stalls}\n"
+    )
+    now = datetime(2026, 12, 20, 5, age).astimezone(timezone.utc)
+    svc = DashboardService(root, enable_wsl=False, now_fn=lambda: now)
+    snapshot = svc.get_snapshot("all")
+    assert snapshot["active_jobs"][0]["progress"]["detached"] is expected
+    assert snapshot["telemetry"]["vram_pct"]["points"][0]["v"] == round(100 * vram / 97887, 1)
+
+
+def test_parse_cpu_sidecar_job_phases() -> None:
+    now = datetime(2026, 12, 19, 23, 15, 0, tzinfo=timezone.utc)  # 2026-12-20 06:15 WIB
+
+    # 1. Uploading bundle with chunk progress & ETA
+    up_log = (
+        "[2026-12-20 05:53:57] Starting isolated High-RAM CPU session 'cpu_highram_sidecar'...\n"
+        "[2026-12-20 05:54:05] CPU runtime ready: cpus=8 ram_gib=50.99\n"
+        "[2026-12-20 05:54:07] Uploading datacrunch2_top1_cpu2.zip (1,903,080,874 bytes) -> /content/jobs/dc2_top1_cpu2...\n"
+    )
+    pu = parse_cpu_sidecar_job(
+        up_log,
+        job_name="dc2_top1_cpu2",
+        active=True,
+        upload_chunk_progress=(103, 114),
+        now_utc=now,
+    )
+    assert pu["project"] == "CrunchDAO"
+    assert pu["cpus"] == 8 and pu["ram_gb"] == 51.0
+    assert pu["is_uploading"] is True
+    assert pu["upload_done"] == 103 and pu["upload_total"] == 114
+    assert pu["progress"]["percent"] == pytest.approx(90.4, abs=0.1)
+    assert "103 / 114 upload chunks" in pu["progress"]["label"]
+    assert pu["progress"]["eta_h"] is not None
+
+    # 2. Remote training with live [status] load1 / mem_avail / elapsed
+    tr_log = (
+        up_log
+        + "[2026-12-20 06:05:00] Bundle upload complete.\n"
+        + "[2026-12-20 06:05:20] Detached training started cleanly: pid=4242\n"
+        + "[2026-12-20 06:14:20] [status] pid=4242 alive=True rc=None log=8192/8192B load1=6.40 mem_avail=38.4GiB elapsed=20.4m\n"
+    )
+    pt = parse_cpu_sidecar_job(tr_log, job_name="dc2_top1_cpu2", active=True, now_utc=now)
+    assert pt["is_uploading"] is False
+    assert pt["remote_pid"] == 4242
+    assert pt["load1"] == 6.4 and pt["cpu_pct"] == pytest.approx(80.0, abs=0.1)
+    assert pt["ram_used_gb"] == pytest.approx(12.6, abs=0.1)
+    assert pt["ram_pct"] == pytest.approx(24.7, abs=0.2)
+    assert "Remote CPU Training" in pt["phase"]
+
+    # 3. Completed SUMMARY_JSON
+    done_log = tr_log + '[2026-12-20 06:30:00] SUMMARY_JSON:{"ok": true}\n'
+    pd = parse_cpu_sidecar_job(done_log, job_name="dc2_top1_cpu2", active=True, now_utc=now)
+    assert pd["phase"] == "Completed" and pd["progress"]["percent"] == 100.0
+
+
+def test_cpu_sidecar_promoted_into_active_jobs_and_queue(tmp_path: Path) -> None:
+    root = _make_synthetic_factory(tmp_path)
+    (root / "logs" / "job_dc2_top1_cpu2.log").write_text(
+        "[2026-12-20 05:53:57] Starting isolated High-RAM CPU session 'cpu_highram_sidecar'...\n"
+        "[2026-12-20 05:54:05] CPU runtime ready: cpus=8 ram_gib=50.99\n"
+        "[2026-12-20 05:54:07] Uploading datacrunch2_top1_cpu2.zip (1,903,080,874 bytes) -> /content/jobs/dc2_top1_cpu2...\n",
+        encoding="utf-8",
+    )
+    svc = DashboardService(
+        root,
+        enable_wsl=True,
+        wsl_probe_fn=lambda: {
+            "sessions": [
+                {"name": "g4_factory_w1", "endpoint": "gpu-g4", "hardware": "G4", "shape": "Standard", "variant": "GPU", "kind": "gpu", "is_highram": False, "cu_rate": 12.35, "default_ram_gb": 167.0, "default_vram_gb": 96.0},
+                {"name": "cpu_highram_sidecar", "endpoint": "m-hm-cpu", "hardware": "CPU High-RAM", "shape": "High-RAM", "variant": "CPU", "kind": "cpu", "is_highram": True, "cu_rate": 0.26, "default_ram_gb": 51.0, "default_cpus": 8, "default_vram_gb": 0.0},
+            ],
+            "usage": {"balance": 1977.07, "rate": 12.61, "active_assignments": 2},
+        },
+        upload_chunk_probe_fn=lambda _logs, _job: (103, 114),
+        pid_alive_fn=lambda _: True,
+    )
+    svc.poll_wsl_once()
+    snap = svc.get_snapshot()
+    assert snap["cpu_sidecar"]["active"] is True
+    assert snap["cpu_sidecar"]["job_name"] == "dc2_top1_cpu2"
+    assert snap["cpu_sidecar"]["upload_done"] == 103
+    assert [j["name"] for j in snap["active_jobs"]] == ["clipmaker_wave4_m6_vision", "dc2_top1_cpu2"]
+    assert snap["queue"]["counts"]["running"] == 2
+    assert snap["queue"]["jobs"][0]["status"] == "running"
+    assert snap["queue"]["jobs"][1]["status"] == "running"
 
 
 def test_busy_port_raises_clean_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
