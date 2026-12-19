@@ -8,11 +8,13 @@
     .\g4.ps1 start -Workers 1 -CuCap 1700
     .\g4.ps1 status
     .\g4.ps1 watch
+    .\g4.ps1 dashboard
+    .\g4.ps1 dashboard -Port 8797 -NoBrowser
     .\g4.ps1 stop
 #>
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("auth", "whoami", "usage", "status", "watch", "enqueue", "cancel", "feed", "start", "stop", "run-cpu")]
+    [ValidateSet("auth", "whoami", "usage", "status", "watch", "enqueue", "cancel", "feed", "start", "stop", "run-cpu", "dashboard")]
     [string]$Action = "status",
 
     [switch]$DryRun,
@@ -23,6 +25,10 @@ param(
     [int]$VramBudgetGb = 80,
     [switch]$NoFeedHook,
     [switch]$NoPreferH100,
+    [int]$Port = 8797,
+    [switch]$NoBrowser,
+    [switch]$Foreground,
+    [string]$FactoryRoot = "",
 
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -224,6 +230,140 @@ switch ($Action) {
             Remove-Item $pf.FullName -Force -ErrorAction SilentlyContinue
         }
         $null = Invoke-FactoryPy @("-m", "factory.cli", "probe", "stop-all", "--workers", "2")
+        exit 0
+    }
+
+    "dashboard" {
+        function Open-InRealChrome {
+            param([string]$TargetUrl)
+            $chromePaths = @(
+                "C:\Program Files\Google\Chrome\Application\chrome.exe",
+                "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                (Join-Path $env:LOCALAPPDATA "Google\Chrome\Application\chrome.exe")
+            )
+            $chromeExe = $chromePaths | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+            if (-not $chromeExe) {
+                $cmd = Get-Command chrome.exe -ErrorAction SilentlyContinue
+                if ($cmd) { $chromeExe = $cmd.Source }
+            }
+            if ($chromeExe) {
+                Start-Process -FilePath $chromeExe -ArgumentList $TargetUrl | Out-Null
+                Write-Host "Opened $TargetUrl in Chrome ($chromeExe)." -ForegroundColor Cyan
+            } else {
+                Write-Warning "Chrome executable not found. Open $TargetUrl manually in Chrome."
+            }
+        }
+
+        $dashUrl = "http://127.0.0.1:$Port"
+        $healthUrl = "$dashUrl/api/health"
+
+        $existingHealth = $null
+        try {
+            $existingHealth = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -ErrorAction Stop
+        } catch {
+            $existingHealth = $null
+        }
+
+        if ($existingHealth -and $existingHealth.service -eq "colabgpu-dashboard") {
+            Write-Host "ColabGPU Dashboard is already running at $dashUrl (root: $($existingHealth.factory_root))." -ForegroundColor Green
+            if (-not $NoBrowser) {
+                Open-InRealChrome -TargetUrl $dashUrl
+            }
+            exit 0
+        }
+
+        $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($listener) {
+            $ownerPid = $listener.OwningProcess
+            $ownerProc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+            $ownerName = if ($ownerProc) { $ownerProc.ProcessName } else { "unknown" }
+            Write-Host "ERROR: Port $Port is already in use by PID $ownerPid ($ownerName). Choose another port with -Port <other>." -ForegroundColor Red
+            exit 1
+        }
+
+        $pyArgs = @(
+            "-m", "factory.dashboard",
+            "--host", "127.0.0.1",
+            "--port", "$Port",
+            "--cu-cap", "$CuCap"
+        )
+        if ($FactoryRoot) {
+            $pyArgs += @("--factory-root", $FactoryRoot)
+        }
+        if ($ExtraArgs) {
+            $pyArgs += $ExtraArgs
+        }
+
+        if ($Foreground) {
+            $rc = Invoke-FactoryPy $pyArgs
+            exit $rc
+        }
+
+        $outLog = Join-Path $env:TEMP "colabgpu_dashboard_$Port.log"
+        if (Test-Path $outLog) {
+            Remove-Item $outLog -Force -ErrorAction SilentlyContinue
+        }
+        $pyArgs += @("--log-file", $outLog)
+        $quotedArgs = $pyArgs | ForEach-Object {
+            if ($_ -match "\s") { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+        }
+        $argStr = $quotedArgs -join " "
+        $startedPid = $null
+        try {
+            $wmi = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+                CommandLine      = "`"$PythonWExe`" $argStr"
+                CurrentDirectory = $Root
+            } -ErrorAction Stop
+            if ($wmi -and $wmi.ReturnValue -eq 0 -and $wmi.ProcessId) {
+                $startedPid = [int]$wmi.ProcessId
+            }
+        } catch {
+            $startedPid = $null
+        }
+        $proc = $null
+        if (-not $startedPid) {
+            $proc = Start-Process -FilePath $PythonWExe `
+                -ArgumentList $argStr `
+                -WorkingDirectory $Root `
+                -WindowStyle Hidden `
+                -PassThru
+            $startedPid = $proc.Id
+        }
+
+        $ready = $null
+        for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Milliseconds 250
+            try {
+                $cand = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 2 -ErrorAction Stop
+                if ($cand -and $cand.service -eq "colabgpu-dashboard") {
+                    $ready = $cand
+                    break
+                }
+            } catch {
+                if ($proc -and $proc.HasExited) {
+                    break
+                }
+            }
+        }
+
+        if (-not $ready) {
+            Write-Host "ERROR: Dashboard failed to start on $dashUrl (PID $startedPid)." -ForegroundColor Red
+            if (Test-Path $outLog) {
+                $errText = (Get-Content $outLog -Raw -ErrorAction SilentlyContinue)
+                if ($errText) {
+                    Write-Host $errText.Trim() -ForegroundColor Red
+                }
+            }
+            exit 1
+        }
+
+        $listenConn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        $actualPid = if ($listenConn) { $listenConn.OwningProcess } else { $startedPid }
+        Write-Host "Started ColabGPU Dashboard at $dashUrl (PID $actualPid, read-only root: $($ready.factory_root))." -ForegroundColor Green
+        Write-Host "Dashboard log: $outLog" -ForegroundColor DarkGray
+        if (-not $NoBrowser) {
+            Open-InRealChrome -TargetUrl $dashUrl
+        }
         exit 0
     }
 }

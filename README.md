@@ -27,6 +27,11 @@ wsl -d Ubuntu -- bash /mnt/c/Users/child/PROJECTS/ColabGPU/wsl/install_colab_cli
 # Check queue, CU burn, and active Colab sessions
 .\g4.ps1 status
 
+# Open the read-only live web dashboard in Chrome (default http://127.0.0.1:8797)
+.\g4.ps1 dashboard
+# Custom port or headless start:
+.\g4.ps1 dashboard -Port 8797 -NoBrowser
+
 # Stop background daemons and terminate active Colab VMs immediately
 .\g4.ps1 stop
 ```
