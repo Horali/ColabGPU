@@ -34,4 +34,4 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 - Warm-VM runs leaked `Qwen3-Omni` VRAM (`61,292 MiB`) in idle kernels; commit `226e369` adds best-effort `release_kernel_vram()`.
 
 ## Active tasks
-- None.
+- [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.
