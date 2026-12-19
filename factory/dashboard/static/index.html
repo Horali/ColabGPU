@@ -1,257 +1,93 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ColabGPU Factory — Live Dashboard</title>
-  <link rel="stylesheet" href="/static/app.css">
-</head>
-<body>
-  <div class="bg-glow" aria-hidden="true"></div>
-
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 28 28" width="22" height="22" fill="none">
-            <rect x="4" y="6" width="20" height="16" rx="3.5" stroke="currentColor" stroke-width="2"/>
-            <rect x="8.5" y="10" width="5" height="8" rx="1.2" fill="currentColor" opacity="0.9"/>
-            <circle cx="18.5" cy="14" r="2.6" stroke="currentColor" stroke-width="1.9"/>
-            <path d="M9 3v3M14 3v3M19 3v3M9 22v3M14 22v3M19 22v3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-        </div>
-        <div class="brand-text">
-          <h1>ColabGPU Factory</h1>
-          <span class="brand-sub" id="factory-root-label">Loading live factory state…</span>
-        </div>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ColabGPU Factory</title>
+    <link rel="stylesheet" href="/static/app.css" />
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <strong class="brand"
+          ><svg
+            viewBox="0 0 30 30"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="3"
+          >
+            <path
+              d="M15 3 3 10l12 7 12-7zM3 16l12 7 12-7M3 22l12 7 12-7"
+            /></svg
+          >ColabGPU</strong
+        >
+        <nav>
+          <a href="#overview">Overview</a><a href="#jobs">Jobs &amp; Exports</a
+          ><a href="#logs">Live Logs</a>
+        </nav>
+        <span id="live" role="status">Connecting</span>
       </div>
-
-      <div class="topbar-pills">
-        <span class="pill pill-sse" id="sse-pill" title="Server-Sent Events live stream">
-          <span class="dot"></span><span id="sse-label">CONNECTING</span>
-        </span>
-        <span class="pill pill-ro" title="Strictly read-only SQLite (?mode=ro) and read-only WSL polling">
-          READ-ONLY
-        </span>
-        <span class="pill pill-worker" id="worker-pill">Worker 1: —</span>
-        <span class="pill pill-wd" id="watchdog-pill">Watchdog: —</span>
-
-        <div class="seg-group" role="group" aria-label="Telemetry timeframe">
-          <button type="button" class="seg-btn" data-window="6h">6h</button>
-          <button type="button" class="seg-btn active" data-window="24h">24h</button>
-          <button type="button" class="seg-btn" data-window="all">All</button>
-        </div>
-
-        <button type="button" class="icon-btn" id="refresh-btn" title="Refresh snapshot now">
-          <svg viewBox="0 0 20 20" width="15" height="15" fill="none">
-            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6M16.5 4.2v3.6h-3.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span>Refresh</span>
-        </button>
-      </div>
-    </div>
-  </header>
-
-  <main class="container">
-    <!-- Row 1: Compute Sessions & CU Gauge -->
-    <section class="compute-grid" aria-label="Active compute sessions and compute units">
-      <div id="gpu-sessions-slot" class="compute-slot">
-        <article class="card skeleton-card"><div class="card-title">Active GPU Session</div><p class="muted">Loading GPU telemetry…</p></article>
-      </div>
-
-      <article class="card cpu-card" id="cpu-sidecar-card">
-        <div class="card-head">
-          <div class="head-left">
-            <span class="tier-badge tier-cpu">CPU</span>
-            <div>
-              <h2 class="card-title">High-RAM CPU Sidecar</h2>
-              <div class="card-sub mono" id="cpu-session-name">cpu_highram_sidecar</div>
-            </div>
-          </div>
-          <span class="status-chip chip-standby" id="cpu-status-chip">STANDBY</span>
-        </div>
-        <div class="cpu-metrics">
-          <div class="mini-stat"><span class="stat-label">vCPUs</span><span class="stat-val mono" id="cpu-cores">8</span></div>
-          <div class="mini-stat"><span class="stat-label">Memory</span><span class="stat-val mono" id="cpu-ram">51.0 GiB</span></div>
-          <div class="mini-stat"><span class="stat-label">Rate</span><span class="stat-val mono accent-violet" id="cpu-rate">+0.26 CU/hr</span></div>
-        </div>
-        <div class="cpu-footer">
-          <span class="muted" id="cpu-last-job">No sidecar job recorded</span>
-          <button type="button" class="link-btn" id="cpu-log-btn">View Sidecar Log</button>
-        </div>
-      </article>
-
-      <article class="card cu-card" id="cu-gauge-card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Compute Units</h2>
-            <div class="card-sub" id="cu-source-label">Waiting for telemetry…</div>
-          </div>
-          <span class="status-chip chip-sky" id="cu-assignments-chip">0 active</span>
-        </div>
-        <div class="gauge-wrap">
-          <svg id="cu-gauge-svg" viewBox="0 0 220 120" class="cu-gauge-svg" aria-label="Compute units gauge">
-            <path class="gauge-track" d="M 22 104 A 88 88 0 0 1 198 104" fill="none" stroke-width="14" stroke-linecap="round"/>
-            <path class="gauge-fill" id="cu-gauge-fill" d="M 22 104 A 88 88 0 0 1 198 104" fill="none" stroke-width="14" stroke-linecap="round"/>
-            <text x="110" y="76" text-anchor="middle" class="gauge-num" id="cu-balance-text">—</text>
-            <text x="110" y="96" text-anchor="middle" class="gauge-unit">CU remaining</text>
-            <text x="110" y="114" text-anchor="middle" class="gauge-rate" id="cu-rate-text">— CU/hr</text>
-          </svg>
-        </div>
-        <div class="ledger-block">
-          <div class="ledger-row">
-            <span class="stat-label">Factory Ledger</span>
-            <span class="mono" id="cu-ledger-text">— / — CU</span>
-          </div>
-          <div class="bar-track bar-sm">
-            <div class="bar-fill bar-amber" id="cu-ledger-bar" style="width: 0%"></div>
-          </div>
-          <div class="ledger-foot">
-            <span class="muted" id="cu-sessions-text">0 sessions logged</span>
-            <span class="muted mono" id="cu-runway-text">Runway: —</span>
+    </header>
+    <main class="wrap">
+      <div id="summary"></div>
+      <section id="overview">
+        <h1>Active sessions</h1>
+        <div id="cards" class="pair"></div>
+        <div class="row heading">
+          <h2>Telemetry</h2>
+          <div id="ranges" class="tabs">
+            <button>6h</button><button>24h</button><button>All</button>
           </div>
         </div>
-      </article>
-    </section>
-
-    <!-- Row 2: Active Job Hero -->
-    <section id="active-jobs-section" class="hero-section" aria-label="Active job progress">
-      <article class="card hero-card">
-        <p class="muted">Loading active job progress…</p>
-      </article>
-    </section>
-
-    <!-- Row 3: Telemetry SVG Charts (2x2) -->
-    <section class="section-block" aria-label="Telemetry charts">
-      <div class="section-head">
-        <h2>Live Telemetry <span class="muted small" id="telemetry-meta">(watchdog.log)</span></h2>
-        <span class="muted small">Hover any chart to inspect timestamps and values</span>
-      </div>
-      <div class="charts-grid">
-        <article class="card chart-card" data-chart="gpu_pct">
-          <div class="chart-head">
-            <div><span class="chart-dot dot-emerald"></span><span class="chart-title">GPU Utilization</span></div>
-            <div class="chart-val mono" id="val-gpu_pct">—</div>
-          </div>
-          <div class="chart-stats mono" id="stats-gpu_pct">min — · avg — · max —</div>
-          <div class="chart-mount" id="chart-gpu_pct"></div>
-        </article>
-
-        <article class="card chart-card" data-chart="vram_used_mib">
-          <div class="chart-head">
-            <div><span class="chart-dot dot-sky"></span><span class="chart-title">VRAM Usage</span></div>
-            <div class="chart-val mono" id="val-vram_used_mib">—</div>
-          </div>
-          <div class="chart-stats mono" id="stats-vram_used_mib">min — · avg — · max —</div>
-          <div class="chart-mount" id="chart-vram_used_mib"></div>
-        </article>
-
-        <article class="card chart-card" data-chart="power_w">
-          <div class="chart-head">
-            <div><span class="chart-dot dot-amber"></span><span class="chart-title">Power Draw</span></div>
-            <div class="chart-val mono" id="val-power_w">—</div>
-          </div>
-          <div class="chart-stats mono" id="stats-power_w">min — · avg — · max —</div>
-          <div class="chart-mount" id="chart-power_w"></div>
-        </article>
-
-        <article class="card chart-card" data-chart="cu_balance">
-          <div class="chart-head">
-            <div><span class="chart-dot dot-violet"></span><span class="chart-title">CU Balance</span></div>
-            <div class="chart-val mono" id="val-cu_balance">—</div>
-          </div>
-          <div class="chart-stats mono" id="stats-cu_balance">min — · avg — · max —</div>
-          <div class="chart-mount" id="chart-cu_balance"></div>
-        </article>
-      </div>
-    </section>
-
-    <!-- Row 4: Queue Board + Milestone Feed -->
-    <section class="split-grid" aria-label="Job queue and milestone feed">
-      <article class="card panel-card">
-        <div class="panel-head">
-          <h2>Queue Status Board</h2>
-          <div class="filter-pills" id="queue-filters"></div>
+        <div id="charts" class="pair"></div>
+        <div class="row heading">
+          <h2>Just finished</h2>
+          <a href="#jobs">View all →</a>
         </div>
-        <div class="table-wrap">
-          <table class="queue-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>Job / Project</th>
-                <th>Status</th>
-                <th>GPU</th>
-                <th>Runtime</th>
-                <th>CU</th>
-                <th>Retry</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody id="queue-tbody">
-              <tr><td colspan="8" class="muted empty-cell">Loading queue…</td></tr>
-            </tbody>
+        <div id="finished"></div>
+      </section>
+      <section id="jobs" hidden>
+        <h1>Jobs &amp; Exports</h1>
+        <div class="row controls">
+          <div id="filters" class="tabs"></div>
+          <input
+            id="query"
+            type="search"
+            placeholder="Find job or project"
+            aria-label="Find job or project"
+          />
+        </div>
+        <div class="panel scroll">
+          <table>
+            <thead></thead>
+            <tbody></tbody>
           </table>
         </div>
-      </article>
-
-      <article class="card panel-card">
-        <div class="panel-head">
-          <h2>Milestone &amp; Activity Feed</h2>
-          <span class="status-chip chip-muted" id="milestone-count">0 events</span>
-        </div>
-        <div class="milestone-list" id="milestone-list">
-          <div class="muted empty-cell">Waiting for activity events…</div>
-        </div>
-      </article>
-    </section>
-
-    <!-- Row 5: Completed Exports ("Just Finished") -->
-    <section class="section-block" aria-label="Completed exports">
-      <div class="section-head wrap">
-        <h2>Just Finished &amp; Verified Exports <span class="status-chip chip-emerald" id="exports-count">0</span></h2>
-        <div class="filter-pills" id="export-filters"></div>
-      </div>
-      <div class="exports-grid" id="exports-grid">
-        <article class="card"><p class="muted">Loading completed exports…</p></article>
-      </div>
-    </section>
-
-    <!-- Row 6: Live Log Viewer -->
-    <section class="card log-card" aria-label="Live log viewer">
-      <div class="log-head">
-        <div class="log-head-left">
-          <h2>Live Logs</h2>
-          <div class="filter-pills" id="log-tabs">
-            <button type="button" class="filter-btn active" data-log="active">Active Job</button>
-            <button type="button" class="filter-btn" data-log="watchdog">Watchdog</button>
-            <button type="button" class="filter-btn" data-log="worker_1">Worker 1</button>
-            <button type="button" class="filter-btn" data-log="cpu_sidecar">CPU Sidecar</button>
+      </section>
+      <section id="logs" hidden>
+        <h1>Live Logs</h1>
+        <div class="panel">
+          <div class="row controls">
+            <select id="source" aria-label="Log source"></select>
+            <input
+              id="search"
+              type="search"
+              placeholder="Filter lines"
+              aria-label="Filter lines"
+            />
+            <button id="pause">Pause</button
+            ><label><input id="follow" type="checkbox" checked /> Follow</label>
           </div>
-          <select id="log-select" class="log-select" aria-label="Historical job logs">
-            <option value="">All job logs…</option>
-          </select>
+          <div id="filename"></div>
+          <div id="console" tabindex="0" aria-label="Log lines"></div>
         </div>
-        <div class="log-controls">
-          <input type="search" id="log-search" class="log-search" placeholder="Filter lines…">
-          <button type="button" class="ctrl-btn active" id="autoscroll-btn">Auto-scroll</button>
-          <button type="button" class="ctrl-btn" id="pause-btn">Pause</button>
-          <button type="button" class="ctrl-btn" id="copy-btn">Copy</button>
-        </div>
-      </div>
-      <div class="log-meta">
-        <span class="mono muted" id="log-source-label">Active Job</span>
-        <span class="mono muted" id="log-line-count">0 lines</span>
-      </div>
-      <pre class="log-viewer mono" id="log-viewer" tabindex="0">Waiting for log stream…</pre>
-    </section>
-  </main>
-
-  <div id="chart-tooltip" class="chart-tooltip" hidden></div>
-  <footer class="footer">
-    <span>ColabGPU Read-Only Live Dashboard · <span id="last-updated">—</span></span>
-    <span class="mono">SSE /api/stream · Zero writes to queue/logs/outputs</span>
-  </footer>
-
-  <script src="/static/app.js"></script>
-</body>
+      </section>
+    </main>
+    <dialog>
+      <form method="dialog"><button aria-label="Close">×</button></form>
+      <div id="detail"></div>
+    </dialog>
+    <div id="tip" hidden></div>
+  </body>
 </html>
