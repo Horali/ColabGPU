@@ -40,6 +40,11 @@ def main() -> int:
     ap.add_argument("--min-vram-gb", type=float, default=0.0)
     ap.add_argument("--peer-config", action="append", default=[], help="Peer worker config paths to exclude")
     ap.add_argument(
+        "--require-accelerator",
+        default="",
+        help="Optional accelerator filter (e.g. G4, H100, A100)",
+    )
+    ap.add_argument(
         "--unregister",
         action="store_true",
         help="Remove --session from local config store without unassigning the remote VM",
@@ -101,14 +106,18 @@ def main() -> int:
             for sess in StateStore(str(p)).list().values():
                 if getattr(sess, "endpoint", None):
                     peer_endpoints.add(str(sess.endpoint))
+    for sess_name, sess in store.list().items():
+        if sess_name != args.session and getattr(sess, "endpoint", None):
+            peer_endpoints.add(str(sess.endpoint))
 
+    req_acc = str(args.require_accelerator or "").strip().upper()
     existing = store.get(args.session)
     if existing is not None:
         if existing.endpoint in by_endpoint and existing.endpoint not in peer_endpoints:
             live = by_endpoint[existing.endpoint]
             acc_val = _enum_name(live.accelerator)
             shape_val = _shape_name(live.machine_shape)
-            if acc_val in _APPROVED_ACCELERATORS:
+            if acc_val in _APPROVED_ACCELERATORS and (not req_acc or acc_val == req_acc):
                 _apply_proxy_info(existing, live.runtime_proxy_info)
                 store.add(existing)
                 print(
@@ -123,13 +132,13 @@ def main() -> int:
                     )
                 )
                 return 0
-        store.remove(args.session)
+            if not (req_acc and acc_val != req_acc):
+                store.remove(args.session)
+        else:
+            store.remove(args.session)
 
     min_vram = float(args.min_vram_gb)
-    if min_vram >= 75.0:
-        priority_map = {"G4": 0, "H100": 1, "A100": 2}
-    else:
-        priority_map = {"G4": 0, "A100": 1, "H100": 2}
+    priority_map = {"G4": 0, "H100": 1, "A100": 2}
 
     candidates: list[tuple[int, int, Any, str, str]] = []
     for idx, a in enumerate(assignments):
@@ -138,6 +147,8 @@ def main() -> int:
         acc_val = _enum_name(a.accelerator)
         shape_val = _shape_name(a.machine_shape)
         if acc_val not in _APPROVED_ACCELERATORS:
+            continue
+        if req_acc and acc_val != req_acc:
             continue
         if min_vram >= 75.0 and acc_val == "A100" and shape_val != "HIGH_RAM":
             continue

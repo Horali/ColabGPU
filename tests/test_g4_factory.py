@@ -248,8 +248,9 @@ def test_g4_and_a100_capacity_falls_back_to_h100(tmp_path: Path) -> None:
     line, tier = runner.ensure_session("g4_factory_w2", gpu="G4", allow_a100_fallback=True)
     assert "H100" in line and tier == "H100"
     new_calls = [c for c in rec.calls if "new" in c]
-    assert len(new_calls) == 4
-    assert new_calls[3][new_calls[3].index("--gpu") + 1] == "H100"
+    assert len(new_calls) == 2
+    assert new_calls[0][new_calls[0].index("--gpu") + 1] == "G4"
+    assert new_calls[1][new_calls[1].index("--gpu") + 1] == "H100"
 
 
 def test_all_capacity_exhausted_triggers_daemon_backoff_sleep(tmp_path: Path) -> None:
@@ -550,7 +551,7 @@ def test_min_vram_80gb_guard_and_two_worker_lane_affinity(tmp_path: Path) -> Non
     assert parse_nvidia_smi_vram_gb("NVIDIA RTX PRO 6000 Blackwell, 97887 MiB") == pytest.approx(95.59, abs=0.05)
     assert parse_nvidia_smi_vram_gb("NO_GPU") is None
 
-    # 80GB+ strict job skips standard A100 (40GB), rejects 40GB returned by A100 --high-mem, and lands on H100 (80GB)
+    # 80GB+ strict job uses speed-first fallback: G4 -> H100 -> A100 --high-mem (never plain 40GB A100).
     class VramGuardedRunner(RecordingWslRunner):
         def __init__(self) -> None:
             super().__init__()
@@ -577,11 +578,11 @@ def test_min_vram_80gb_guard_and_two_worker_lane_affinity(tmp_path: Path) -> Non
     line, tier = runner.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=True, min_vram_gb=75.0)
     assert "H100" in line and tier == "H100"
     new_calls = [c for c in rec.calls if "new" in c]
-    assert len(new_calls) == 3
-    assert "--high-mem" in new_calls[1]  # skipped plain A100 (40GB)
-    assert any("stop" in c for c in rec.calls)  # stopped rejected 40GB A100 immediately
+    assert len(new_calls) == 2
+    assert new_calls[0][new_calls[0].index("--gpu") + 1] == "G4"
+    assert new_calls[1][new_calls[1].index("--gpu") + 1] == "H100"
 
-    # If both A100-high-mem (returns 40GB) and H100 (returns 503) fail, raise ColabCapacityError without burning retry
+    # If G4 and H100 return 503 and A100 --high-mem returns 40GB, reject/stop it and raise ColabCapacityError without burning retry.
     class Reject40And503H100Runner(VramGuardedRunner):
         def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
             cmd = list(args)
@@ -591,9 +592,15 @@ def test_min_vram_80gb_guard_and_two_worker_lane_affinity(tmp_path: Path) -> Non
                 return CommandResult(1, "", "503 Service Unavailable")
             return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
 
-    runner_fail = ColabRunner(worker_id=1, command_runner=Reject40And503H100Runner(), logs_dir=tmp_path / "logs")
-    with pytest.raises(ColabCapacityError, match="503"):
+    rec_fail = Reject40And503H100Runner()
+    runner_fail = ColabRunner(worker_id=1, command_runner=rec_fail, logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabCapacityError, match="below required min_vram_gb=75"):
         runner_fail.ensure_session("g4_factory_w1", gpu="G4", allow_a100_fallback=True, min_vram_gb=75.0)
+    fail_new_calls = [c for c in rec_fail.calls if "new" in c]
+    assert len(fail_new_calls) == 3
+    assert fail_new_calls[1][fail_new_calls[1].index("--gpu") + 1] == "H100"
+    assert fail_new_calls[2][fail_new_calls[2].index("--gpu") + 1] == "A100" and "--high-mem" in fail_new_calls[2]
+    assert any("stop" in c for c in rec_fail.calls)
     db_fail = QueueDB(tmp_path / "cap_vram.sqlite3")
     db_fail.enqueue_job(
         name="clipmaker_80gb",
@@ -1292,5 +1299,89 @@ def test_exec_inline_retries_transient_timeout_not_auth(tmp_path: Path) -> None:
     with pytest.raises(ColabAuthError):
         auth_runner._exec_inline("g4_factory_w1", "print('ok')\n", timeout_s=120.0, retries=2)
     assert len(auth_calls) == 1
+
+
+def test_ensure_session_tries_g4_upgrade_before_reusing_a100(tmp_path: Path) -> None:
+    A100_LINE = "NVIDIA A100-SXM4-80GB, 81920 MiB"
+    G4_LINE = "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB"
+
+    class UpgradeProbeRunner(RecordingWslRunner):
+        def __init__(self, *, active_gpu: str, adopt_g4: bool, cli_new_g4: bool) -> None:
+            super().__init__(gpu_line=active_gpu)
+            self.status_alive = True
+            self.adopt_g4 = adopt_g4
+            self.cli_new_g4 = cli_new_g4
+            self.session_gpus = {"g4_factory_w1": active_gpu}
+
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            if len(cmd) > 1 and "colab_adopt.py" in cmd[1]:
+                self.calls.append(cmd)
+                if "--unregister" in cmd:
+                    sess = cmd[cmd.index("--session") + 1]
+                    self.session_gpus.pop(sess, None)
+                    return CommandResult(0, '{"unregistered": true}\n', "")
+                if "--clone-from" in cmd:
+                    src = cmd[cmd.index("--from-session") + 1]
+                    dst = cmd[cmd.index("--session") + 1]
+                    if src in self.session_gpus:
+                        self.session_gpus[dst] = self.session_gpus[src]
+                    return CommandResult(0, json.dumps({"cloned": True, "session": dst}) + "\n", "")
+                if "--require-accelerator" in cmd and cmd[cmd.index("--require-accelerator") + 1] == "G4" and self.adopt_g4:
+                    sess = cmd[cmd.index("--session") + 1]
+                    self.session_gpus[sess] = G4_LINE
+                    return CommandResult(0, json.dumps({"adopted": True, "accelerator": "G4"}) + "\n", "")
+                return CommandResult(0, '{"adopted": false}\n', "")
+
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            sess = cmd[cmd.index("-s") + 1] if "-s" in cmd else "g4_factory_w1"
+            if subcmd == "new":
+                self.calls.append(cmd)
+                if self.cli_new_g4 and "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "G4":
+                    self.session_gpus[sess] = G4_LINE
+                    return CommandResult(0, "Created G4", "")
+                return CommandResult(1, "", "503 Service Unavailable")
+            if subcmd == "stop":
+                self.calls.append(cmd)
+                self.session_gpus.pop(sess, None)
+                return CommandResult(0, "Stopped", "")
+            if subcmd == "exec":
+                self.calls.append(cmd)
+                f_idx = cmd.index("-f") + 1 if "-f" in cmd else -1
+                content = wsl_to_win_path(cmd[f_idx]).read_text(encoding="utf-8") if f_idx >= 0 else ""
+                if "nvidia-smi" in content:
+                    return CommandResult(0, self.session_gpus.get(sess, "NO_GPU") + "\n", "")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    # Case 1: G4 unavailable (adopt=False, new=503) -> stays on A100 without stopping g4_factory_w1.
+    r1 = UpgradeProbeRunner(active_gpu=A100_LINE, adopt_g4=False, cli_new_g4=False)
+    line1, tier1 = ColabRunner(worker_id=1, command_runner=r1, logs_dir=tmp_path / "l1").ensure_session("g4_factory_w1", gpu="G4")
+    assert tier1 == "A100" and "A100" in line1
+    assert any("--require-accelerator" in c for c in r1.calls)
+    assert any("new" in c and "g4_factory_w1_g4_probe" in c for c in r1.calls)
+    assert not any("stop" in c and "g4_factory_w1" in c for c in r1.calls)
+
+    # Case 2: G4 available via CLI new -> stops old A100, promotes probe, returns G4.
+    r2 = UpgradeProbeRunner(active_gpu=A100_LINE, adopt_g4=False, cli_new_g4=True)
+    line2, tier2 = ColabRunner(worker_id=1, command_runner=r2, logs_dir=tmp_path / "l2").ensure_session("g4_factory_w1", gpu="G4")
+    assert tier2 == "G4" and "RTX PRO 6000" in line2
+    assert any("stop" in c and "g4_factory_w1" in c for c in r2.calls)
+    assert any("--clone-from" in c and "--from-session" in c and "g4_factory_w1_g4_probe" in c for c in r2.calls)
+    assert r2.session_gpus.get("g4_factory_w1") == G4_LINE
+
+    # Case 3: G4 available via unclaimed adopt -> no `colab new`, stops old A100, promotes probe, returns G4.
+    r3 = UpgradeProbeRunner(active_gpu=A100_LINE, adopt_g4=True, cli_new_g4=False)
+    line3, tier3 = ColabRunner(worker_id=1, command_runner=r3, logs_dir=tmp_path / "l3").ensure_session("g4_factory_w1", gpu="G4")
+    assert tier3 == "G4" and "RTX PRO 6000" in line3
+    assert not any("new" in c for c in r3.calls)
+    assert any("stop" in c and "g4_factory_w1" in c for c in r3.calls)
+    assert any("--clone-from" in c for c in r3.calls)
+
+    # Case 4: Already on G4 -> zero probe calls.
+    r4 = UpgradeProbeRunner(active_gpu=G4_LINE, adopt_g4=True, cli_new_g4=True)
+    line4, tier4 = ColabRunner(worker_id=1, command_runner=r4, logs_dir=tmp_path / "l4").ensure_session("g4_factory_w1", gpu="G4")
+    assert tier4 == "G4" and "RTX PRO 6000" in line4
+    assert not any("--require-accelerator" in c for c in r4.calls)
+    assert not any("g4_factory_w1_g4_probe" in " ".join(c) for c in r4.calls)
 
 

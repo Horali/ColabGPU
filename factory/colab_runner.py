@@ -392,7 +392,13 @@ class ColabRunner:
         """Best-effort stop for all sessions tracked by this worker config."""
         self._invoke(["stop", "--all"], use_worker_config=True, timeout_s=60.0, check=False)
 
-    def adopt_existing_session(self, session: str, *, min_vram_gb: float = 0.0) -> bool:
+    def adopt_existing_session(
+        self,
+        session: str,
+        *,
+        min_vram_gb: float = 0.0,
+        require_accelerator: str | None = None,
+    ) -> bool:
         """Adopt an unclaimed live Chrome/Colab session (0 POST /tun/m/assign calls)."""
         peer_id = 2 if self.worker_id == 1 else 1
         cmd = [
@@ -407,6 +413,9 @@ class ColabRunner:
             "--peer-config",
             f"/home/horali/.config/colab-cli/worker_{peer_id}.json",
         ]
+        clean_req = (require_accelerator or "").strip().upper()
+        if clean_req:
+            cmd.extend(["--require-accelerator", clean_req])
         try:
             res = self._run(cmd, timeout_s=45.0)
         except ColabRunnerError:
@@ -421,6 +430,90 @@ class ColabRunner:
                 except json.JSONDecodeError:
                     return False
         return False
+
+    def _promote_session(self, src_session: str, dst_session: str) -> bool:
+        """Move ``src_session`` metadata onto ``dst_session`` and unregister ``src_session``."""
+        cfg = self._worker_config_wsl()
+        cmd = [
+            WSL_COLAB_PYTHON,
+            WSL_ADOPT_SCRIPT,
+            "--config",
+            cfg,
+            "--session",
+            dst_session,
+            "--clone-from",
+            cfg,
+            "--from-session",
+            src_session,
+        ]
+        try:
+            res = self._run(cmd, timeout_s=30.0)
+        except ColabRunnerError:
+            return False
+        if res.returncode != 0:
+            return False
+        for raw_line in reversed(res.stdout.splitlines()):
+            line = raw_line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    if bool(json.loads(line).get("cloned")):
+                        self._unregister_local_session(src_session)
+                        return True
+                    return False
+                except json.JSONDecodeError:
+                    return False
+        return False
+
+    def _try_upgrade_to_g4(self, session: str, *, min_vram_gb: float = 0.0) -> tuple[str, str] | None:
+        """Try unclaimed G4 adoption first, then a fresh CLI G4 probe, before keeping a slower GPU."""
+        probe_session = f"{session}_g4_probe"
+
+        if self.adopt_existing_session(probe_session, min_vram_gb=min_vram_gb, require_accelerator="G4"):
+            try:
+                probe_line, probe_tier = self.verify_gpu_or_abort(
+                    probe_session, min_vram_gb=min_vram_gb, stop_on_low_vram=False
+                )
+            except ColabAuthError:
+                raise
+            except (ColabSessionLostError, ColabCapacityError, WrongGpuError, ColabRunnerError):
+                self._unregister_local_session(probe_session)
+            else:
+                if probe_tier == "G4":
+                    self.stop_session(session)
+                    self._promote_session(probe_session, session)
+                    return probe_line, probe_tier
+                self._unregister_local_session(probe_session)
+
+        try:
+            self._invoke(
+                ["new", "-s", probe_session, "--gpu", "G4"],
+                use_worker_config=True,
+                timeout_s=120.0,
+                check=True,
+            )
+        except ColabAuthError:
+            raise
+        except ColabRunnerError:
+            self._unregister_local_session(probe_session)
+            return None
+
+        try:
+            probe_line, probe_tier = self.verify_gpu_or_abort(
+                probe_session, min_vram_gb=min_vram_gb, stop_on_low_vram=True
+            )
+        except ColabAuthError:
+            raise
+        except (ColabSessionLostError, ColabCapacityError, WrongGpuError, ColabRunnerError):
+            self._unregister_local_session(probe_session)
+            return None
+
+        if probe_tier == "G4":
+            self.stop_session(session)
+            self._promote_session(probe_session, session)
+            return probe_line, probe_tier
+
+        self.stop_session(probe_session)
+        return None
 
     def _unregister_local_session(self, session: str) -> None:
         """Remove ``session`` from this worker's local store without terminating the remote VM."""
@@ -524,6 +617,7 @@ class ColabRunner:
         gpu: str = "G4",
         allow_a100_fallback: bool = True,
         min_vram_gb: float = 0.0,
+        prefer_g4_upgrade: bool = True,
     ) -> tuple[str, str]:
         """Ensure an active, GPU-verified Colab runtime for ``session``."""
         target = gpu.strip().upper()
@@ -538,7 +632,12 @@ class ColabRunner:
             status = CommandResult(1, "", str(exc))
         if status.returncode == 0 and not matches_session_lost(status.combined):
             try:
-                return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
+                gpu_line, tier = self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
+                if target == "G4" and prefer_g4_upgrade and tier != "G4":
+                    upgraded = self._try_upgrade_to_g4(session, min_vram_gb=min_vram_gb)
+                    if upgraded is not None:
+                        return upgraded
+                return gpu_line, tier
             except (ColabSessionLostError, ColabCapacityError):
                 self.stop_session(session)
 
@@ -553,12 +652,12 @@ class ColabRunner:
         candidates: list[tuple[str, bool]] = [(target, False)]
         if float(min_vram_gb) >= 75.0:
             if target == "G4" and allow_a100_fallback:
-                candidates.extend([("A100", True), ("H100", False)])
+                candidates.extend([("H100", False), ("A100", True)])
             elif target == "A100":
                 candidates = [("A100", True), ("H100", False)]
         else:
             if target == "G4" and allow_a100_fallback:
-                candidates.extend([("A100", False), ("A100", True), ("H100", False)])
+                candidates.extend([("H100", False), ("A100", True), ("A100", False)])
             elif target == "A100":
                 candidates.extend([("A100", True), ("H100", False)])
 
