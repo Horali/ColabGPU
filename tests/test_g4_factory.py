@@ -1385,3 +1385,108 @@ def test_ensure_session_tries_g4_upgrade_before_reusing_a100(tmp_path: Path) -> 
     assert not any("g4_factory_w1_g4_probe" in " ".join(c) for c in r4.calls)
 
 
+def test_ensure_session_h100_priority_and_vram_guard(tmp_path: Path) -> None:
+    G4_LINE = "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB"
+    H100_LINE = "NVIDIA H100 80GB HBM3, 81559 MiB"
+    A100_LINE = "NVIDIA A100-SXM4-40GB, 40960 MiB"
+
+    class H100ProbeRunner(RecordingWslRunner):
+        def __init__(self, *, status_alive: bool, active_gpu: str, h100_ok: bool, g4_ok: bool = False, a100_hm_ok: bool = False) -> None:
+            super().__init__(gpu_line=active_gpu)
+            self.status_alive = status_alive
+            self.h100_ok = h100_ok
+            self.g4_ok = g4_ok
+            self.a100_hm_ok = a100_hm_ok
+            self.session_gpus = {"g4_factory_w1": active_gpu} if status_alive else {}
+            self.new_attempts: list[tuple[str, bool]] = []
+
+        def __call__(self, args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+            cmd = list(args)
+            if len(cmd) > 1 and "colab_adopt.py" in cmd[1]:
+                self.calls.append(cmd)
+                if "--unregister" in cmd:
+                    sess = cmd[cmd.index("--session") + 1]
+                    self.session_gpus.pop(sess, None)
+                    return CommandResult(0, '{"unregistered": true}\n', "")
+                if "--clone-from" in cmd:
+                    src = cmd[cmd.index("--from-session") + 1]
+                    dst = cmd[cmd.index("--session") + 1]
+                    if src in self.session_gpus:
+                        self.session_gpus[dst] = self.session_gpus[src]
+                    return CommandResult(0, json.dumps({"cloned": True, "session": dst}) + "\n", "")
+                return CommandResult(0, '{"adopted": false}\n', "")
+
+            subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+            sess = cmd[cmd.index("-s") + 1] if "-s" in cmd else "g4_factory_w1"
+            if subcmd == "status":
+                self.calls.append(cmd)
+                return CommandResult(0 if sess in self.session_gpus else 1, "active" if sess in self.session_gpus else "Session not found", "")
+            if subcmd == "new":
+                self.calls.append(cmd)
+                gpu_req = cmd[cmd.index("--gpu") + 1] if "--gpu" in cmd else "CPU"
+                high_mem = "--high-mem" in cmd
+                self.new_attempts.append((gpu_req, high_mem))
+                if gpu_req == "H100" and self.h100_ok:
+                    self.session_gpus[sess] = H100_LINE
+                    return CommandResult(0, "Created H100", "")
+                if gpu_req == "G4" and self.g4_ok:
+                    self.session_gpus[sess] = G4_LINE
+                    return CommandResult(0, "Created G4", "")
+                if gpu_req == "A100" and high_mem and self.a100_hm_ok:
+                    self.session_gpus[sess] = "NVIDIA A100-SXM4-80GB, 81920 MiB"
+                    return CommandResult(0, "Created A100 HM", "")
+                if gpu_req == "A100" and not high_mem:
+                    self.session_gpus[sess] = A100_LINE
+                    return CommandResult(0, "Created A100", "")
+                return CommandResult(1, "", "503 Service Unavailable")
+            if subcmd == "stop":
+                self.calls.append(cmd)
+                self.session_gpus.pop(sess, None)
+                return CommandResult(0, "Stopped", "")
+            if subcmd == "exec":
+                self.calls.append(cmd)
+                f_idx = cmd.index("-f") + 1 if "-f" in cmd else -1
+                content = wsl_to_win_path(cmd[f_idx]).read_text(encoding="utf-8") if f_idx >= 0 else ""
+                if "nvidia-smi" in content:
+                    return CommandResult(0, self.session_gpus.get(sess, "NO_GPU") + "\n", "")
+            return super().__call__(args, timeout_s=timeout_s, log_file=log_file)
+
+    # 1a. Active G4 + prefer_h100 + <75GB, H100 available -> upgrades to H100, stops old G4.
+    r1 = H100ProbeRunner(status_alive=True, active_gpu=G4_LINE, h100_ok=True)
+    line1, tier1 = ColabRunner(worker_id=1, command_runner=r1, logs_dir=tmp_path / "h1").ensure_session(
+        "g4_factory_w1", gpu="G4", min_vram_gb=0.0, prefer_h100=True
+    )
+    assert tier1 == "H100" and "H100" in line1
+    assert any("new" in c and "g4_factory_w1_h100_probe" in c and "H100" in c for c in r1.calls)
+    assert any("stop" in c and "g4_factory_w1" in c for c in r1.calls)
+    assert r1.session_gpus.get("g4_factory_w1") == H100_LINE
+
+    # 1b. Active G4 + prefer_h100 + <75GB, H100 returns 503 -> keeps G4 untouched.
+    r2 = H100ProbeRunner(status_alive=True, active_gpu=G4_LINE, h100_ok=False)
+    line2, tier2 = ColabRunner(worker_id=1, command_runner=r2, logs_dir=tmp_path / "h2").ensure_session(
+        "g4_factory_w1", gpu="G4", min_vram_gb=0.0, prefer_h100=True
+    )
+    assert tier2 == "G4" and "RTX PRO 6000" in line2
+    assert any("new" in c and "g4_factory_w1_h100_probe" in c for c in r2.calls)
+    assert not any("stop" in c and "g4_factory_w1" in c for c in r2.calls)
+
+    # 2. Fresh session + prefer_h100 + <75GB -> tries H100 -> G4 -> A100 HM -> A100.
+    r3 = H100ProbeRunner(status_alive=False, active_gpu=A100_LINE, h100_ok=False, g4_ok=False, a100_hm_ok=False)
+    line3, tier3 = ColabRunner(worker_id=1, command_runner=r3, logs_dir=tmp_path / "h3").ensure_session(
+        "g4_factory_w1", gpu="G4", min_vram_gb=0.0, prefer_h100=True
+    )
+    assert tier3 == "A100" and "40GB" in line3
+    assert r3.new_attempts == [("H100", False), ("G4", False), ("A100", True), ("A100", False)]
+    assert any("--prefer-accelerator" in c and "H100" in c for c in r3.calls)
+
+    # 3. Active G4 + prefer_h100 + >=75GB -> stays G4-first with zero H100 probe.
+    r4 = H100ProbeRunner(status_alive=True, active_gpu=G4_LINE, h100_ok=True)
+    line4, tier4 = ColabRunner(worker_id=1, command_runner=r4, logs_dir=tmp_path / "h4").ensure_session(
+        "g4_factory_w1", gpu="G4", min_vram_gb=75.0, prefer_h100=True
+    )
+    assert tier4 == "G4" and "RTX PRO 6000" in line4
+    assert not any("h100_probe" in " ".join(c) for c in r4.calls)
+    assert not any("new" in c for c in r4.calls)
+
+
+

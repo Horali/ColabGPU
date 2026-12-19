@@ -45,6 +45,11 @@ def main() -> int:
         help="Optional accelerator filter (e.g. G4, H100, A100)",
     )
     ap.add_argument(
+        "--prefer-accelerator",
+        default="",
+        help="Preferred accelerator order leader (e.g. H100 or G4)",
+    )
+    ap.add_argument(
         "--unregister",
         action="store_true",
         help="Remove --session from local config store without unassigning the remote VM",
@@ -138,7 +143,11 @@ def main() -> int:
             store.remove(args.session)
 
     min_vram = float(args.min_vram_gb)
-    priority_map = {"G4": 0, "H100": 1, "A100": 2}
+    pref_acc = str(args.prefer_accelerator or "").strip().upper()
+    if pref_acc == "H100" and min_vram < 75.0:
+        priority_map = {"H100": 0, "G4": 1, "A100": 2}
+    else:
+        priority_map = {"G4": 0, "H100": 1, "A100": 2}
 
     candidates: list[tuple[int, int, Any, str, str]] = []
     for idx, a in enumerate(assignments):

@@ -398,6 +398,7 @@ class ColabRunner:
         *,
         min_vram_gb: float = 0.0,
         require_accelerator: str | None = None,
+        prefer_accelerator: str | None = None,
     ) -> bool:
         """Adopt an unclaimed live Chrome/Colab session (0 POST /tun/m/assign calls)."""
         peer_id = 2 if self.worker_id == 1 else 1
@@ -416,6 +417,9 @@ class ColabRunner:
         clean_req = (require_accelerator or "").strip().upper()
         if clean_req:
             cmd.extend(["--require-accelerator", clean_req])
+        clean_pref = (prefer_accelerator or "").strip().upper()
+        if clean_pref:
+            cmd.extend(["--prefer-accelerator", clean_pref])
         try:
             res = self._run(cmd, timeout_s=45.0)
         except ColabRunnerError:
@@ -464,11 +468,18 @@ class ColabRunner:
                     return False
         return False
 
-    def _try_upgrade_to_g4(self, session: str, *, min_vram_gb: float = 0.0) -> tuple[str, str] | None:
-        """Try unclaimed G4 adoption first, then a fresh CLI G4 probe, before keeping a slower GPU."""
-        probe_session = f"{session}_g4_probe"
+    def _try_upgrade_to_tier(
+        self,
+        session: str,
+        *,
+        target_tier: str,
+        min_vram_gb: float = 0.0,
+    ) -> tuple[str, str] | None:
+        """Try unclaimed adoption then a fresh CLI probe for ``target_tier`` before keeping a slower GPU."""
+        tier_up = target_tier.strip().upper()
+        probe_session = f"{session}_{tier_up.lower()}_probe"
 
-        if self.adopt_existing_session(probe_session, min_vram_gb=min_vram_gb, require_accelerator="G4"):
+        if self.adopt_existing_session(probe_session, min_vram_gb=min_vram_gb, require_accelerator=tier_up):
             try:
                 probe_line, probe_tier = self.verify_gpu_or_abort(
                     probe_session, min_vram_gb=min_vram_gb, stop_on_low_vram=False
@@ -478,7 +489,7 @@ class ColabRunner:
             except (ColabSessionLostError, ColabCapacityError, WrongGpuError, ColabRunnerError):
                 self._unregister_local_session(probe_session)
             else:
-                if probe_tier == "G4":
+                if probe_tier == tier_up:
                     self.stop_session(session)
                     self._promote_session(probe_session, session)
                     return probe_line, probe_tier
@@ -486,7 +497,7 @@ class ColabRunner:
 
         try:
             self._invoke(
-                ["new", "-s", probe_session, "--gpu", "G4"],
+                ["new", "-s", probe_session, "--gpu", tier_up],
                 use_worker_config=True,
                 timeout_s=120.0,
                 check=True,
@@ -507,13 +518,17 @@ class ColabRunner:
             self._unregister_local_session(probe_session)
             return None
 
-        if probe_tier == "G4":
+        if probe_tier == tier_up:
             self.stop_session(session)
             self._promote_session(probe_session, session)
             return probe_line, probe_tier
 
         self.stop_session(probe_session)
         return None
+
+    def _try_upgrade_to_g4(self, session: str, *, min_vram_gb: float = 0.0) -> tuple[str, str] | None:
+        """Try unclaimed G4 adoption first, then a fresh CLI G4 probe, before keeping a slower GPU."""
+        return self._try_upgrade_to_tier(session, target_tier="G4", min_vram_gb=min_vram_gb)
 
     def _unregister_local_session(self, session: str) -> None:
         """Remove ``session`` from this worker's local store without terminating the remote VM."""
@@ -618,11 +633,17 @@ class ColabRunner:
         allow_a100_fallback: bool = True,
         min_vram_gb: float = 0.0,
         prefer_g4_upgrade: bool = True,
+        prefer_h100: bool = False,
     ) -> tuple[str, str]:
         """Ensure an active, GPU-verified Colab runtime for ``session``."""
         target = gpu.strip().upper()
         if target not in ("G4", "A100", "H100"):
             raise WrongGpuError(f"Requested unapproved GPU {gpu!r}. Use G4, A100, or H100.")
+        desired_tier = (
+            "H100"
+            if (target == "H100" or (target == "G4" and prefer_h100 and float(min_vram_gb) < 75.0))
+            else target
+        )
 
         try:
             status = self._invoke(["status", "-s", session], use_worker_config=True, timeout_s=45.0, check=False)
@@ -633,15 +654,21 @@ class ColabRunner:
         if status.returncode == 0 and not matches_session_lost(status.combined):
             try:
                 gpu_line, tier = self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
-                if target == "G4" and prefer_g4_upgrade and tier != "G4":
-                    upgraded = self._try_upgrade_to_g4(session, min_vram_gb=min_vram_gb)
+                if desired_tier in ("G4", "H100") and prefer_g4_upgrade and tier != desired_tier:
+                    upgraded = self._try_upgrade_to_tier(
+                        session, target_tier=desired_tier, min_vram_gb=min_vram_gb
+                    )
                     if upgraded is not None:
                         return upgraded
                 return gpu_line, tier
             except (ColabSessionLostError, ColabCapacityError):
                 self.stop_session(session)
 
-        if self.adopt_existing_session(session, min_vram_gb=min_vram_gb):
+        if self.adopt_existing_session(
+            session,
+            min_vram_gb=min_vram_gb,
+            prefer_accelerator="H100" if desired_tier == "H100" else None,
+        ):
             try:
                 return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb, stop_on_low_vram=False)
             except ColabSessionLostError:
@@ -649,17 +676,25 @@ class ColabRunner:
             except ColabCapacityError:
                 pass
 
-        candidates: list[tuple[str, bool]] = [(target, False)]
-        if float(min_vram_gb) >= 75.0:
-            if target == "G4" and allow_a100_fallback:
-                candidates.extend([("H100", False), ("A100", True)])
-            elif target == "A100":
-                candidates = [("A100", True), ("H100", False)]
+        if desired_tier == "H100":
+            candidates: list[tuple[str, bool]] = [("H100", False)]
+            if allow_a100_fallback:
+                if float(min_vram_gb) >= 75.0:
+                    candidates.extend([("G4", False), ("A100", True)])
+                else:
+                    candidates.extend([("G4", False), ("A100", True), ("A100", False)])
         else:
-            if target == "G4" and allow_a100_fallback:
-                candidates.extend([("H100", False), ("A100", True), ("A100", False)])
-            elif target == "A100":
-                candidates.extend([("A100", True), ("H100", False)])
+            candidates = [(target, False)]
+            if float(min_vram_gb) >= 75.0:
+                if target == "G4" and allow_a100_fallback:
+                    candidates.extend([("H100", False), ("A100", True)])
+                elif target == "A100":
+                    candidates = [("A100", True), ("H100", False)]
+            else:
+                if target == "G4" and allow_a100_fallback:
+                    candidates.extend([("H100", False), ("A100", True), ("A100", False)])
+                elif target == "A100":
+                    candidates.extend([("A100", True), ("H100", False)])
 
         last_err: Exception | None = None
         for cand, high_mem in candidates:

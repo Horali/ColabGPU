@@ -22,6 +22,7 @@ param(
     [int]$MaxPackedJobs = 4,
     [int]$VramBudgetGb = 80,
     [switch]$NoFeedHook,
+    [switch]$NoPreferH100,
 
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
@@ -163,6 +164,9 @@ switch ($Action) {
             )
             if (-not $NoFeedHook) {
                 $argList += "--feed-hook"
+            }
+            if (-not $NoPreferH100) {
+                $argList += "--prefer-h100"
             }
             $argStr = ($argList -join " ")
             $taskName = "ColabGPU-G4-Worker$w"

@@ -32,6 +32,8 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 - Wave 1 `0.6369` AUC suffered from missing `public_val` Tier-2 merge, 260-clip val-to-train overlap, `0.5278`-AUC Omni targets (`33.5%` placeholder critiques), `streamer=` shortcut, and `0.65` `taste_weight` on only `34` picks. Commit `466c10f` fixes all five.
 - Single-PUT uploads > ~100 MB timed out via `google-colab-cli`; commit `226e369` adds `.partXXXX` chunking + SHA-256 check in `factory/colab_runner.py`, and WSL `colab_cli/contents.py` is patched for native `12 MiB` chunked PUTs (`3` retries).
 - Warm-VM runs leaked `Qwen3-Omni` VRAM (`61,292 MiB`) in idle kernels; commit `226e369` adds best-effort `release_kernel_vram()`.
+- High-RAM CPU concurrency works alongside live `G4` (`2026-12-20` probe): `colab new -s cpu_probe --high-mem` returned `READY` (`8` CPUs, `51.0 GiB` RAM, `+0.26 CU/hr`, `Active assignments: 2`); probe stopped cleanly back to `1` assignment (`12.35 CU/hr`).
+- `H100`-first priority (`--prefer-h100`, default on in `g4.ps1 start`, opt out with `-NoPreferH100`) orders `< 75 GB` jobs `H100 -> G4 -> A100 High-RAM -> A100` while keeping `>= 75 GB` jobs (e.g. `ClipMaker`) `G4`-first. Takes effect on next clean `Worker 1` restart.
 
 ## Active tasks
 - [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.

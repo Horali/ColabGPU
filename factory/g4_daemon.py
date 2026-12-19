@@ -43,6 +43,7 @@ class G4Daemon:
         vram_budget_gb: float = 80.0,
         pack_stagger_s: float = 25.0,
         feed_hook: bool = False,
+        prefer_h100: bool = False,
         db: QueueDB | None = None,
         runner: ColabRunner | None = None,
         catalog_path: str | Path = DEFAULT_CATALOG_PATH,
@@ -61,6 +62,7 @@ class G4Daemon:
         self.vram_budget_gb = max(0.0, float(vram_budget_gb))
         self.pack_stagger_s = max(0.0, float(pack_stagger_s))
         self.feed_hook = bool(feed_hook)
+        self.prefer_h100 = bool(prefer_h100)
         self.db = db or QueueDB(DEFAULT_DB_PATH)
         self.logs_dir = Path(logs_dir)
         self.pid_file = Path(pid_file) if pid_file is not None else (self.db.db_path.parent / f"worker_{self.worker_id}.pid")
@@ -271,13 +273,18 @@ class G4Daemon:
 
         try:
             min_vram_gb = float(job.env_vars.get("COLAB_MIN_VRAM_GB", "0") or 0.0)
+            use_h100 = (self.prefer_h100 or job.env_vars.get("COLAB_PREFER_H100") == "1") and min_vram_gb < 75.0
             vram_note = f" min_vram_gb={min_vram_gb:.0f}" if min_vram_gb > 0 else ""
-            self._log(f"Starting job id={job.id} name='{job.name}' project='{job.project}' gpu={job.gpu}{vram_note}")
+            h100_note = " prefer_h100=True" if use_h100 else ""
+            self._log(
+                f"Starting job id={job.id} name='{job.name}' project='{job.project}' gpu={job.gpu}{vram_note}{h100_note}"
+            )
             gpu_line, gpu_tier = self.runner.ensure_session(
                 self.session_name,
                 gpu=job.gpu,
                 allow_a100_fallback=True,
                 min_vram_gb=min_vram_gb,
+                prefer_h100=use_h100,
             )
             self._consecutive_capacity_waits = 0
             self.vm_active = True
@@ -443,7 +450,8 @@ class G4Daemon:
         self.pid_file.parent.mkdir(parents=True, exist_ok=True)
         self.pid_file.write_text(pid_str + "\n", encoding="utf-8")
         self._log(
-            f"Daemon worker {self.worker_id} started (pid={pid_str}, cu_cap={self.cu_cap:.1f}, feed_hook={self.feed_hook})"
+            f"Daemon worker {self.worker_id} started (pid={pid_str}, cu_cap={self.cu_cap:.1f}, "
+            f"feed_hook={self.feed_hook}, prefer_h100={self.prefer_h100})"
         )
         recovered = self.db.recover_orphaned_jobs(self.worker_id)
         if recovered:
@@ -490,6 +498,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--vram-budget-gb", type=float, default=80.0)
     parser.add_argument("--pack-stagger-s", type=float, default=25.0)
     parser.add_argument("--feed-hook", action="store_true")
+    parser.add_argument("--prefer-h100", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
@@ -506,6 +515,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         vram_budget_gb=args.vram_budget_gb,
         pack_stagger_s=args.pack_stagger_s,
         feed_hook=args.feed_hook,
+        prefer_h100=args.prefer_h100,
         db=QueueDB(args.db),
         catalog_path=args.catalog,
     )
