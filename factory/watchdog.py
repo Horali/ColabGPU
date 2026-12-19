@@ -153,9 +153,9 @@ def default_remote_probe(job_name: str) -> dict[str, Any]:
         return {"probe_error": "no_worker1_endpoint"}
 
     remote_code = (
-        "import json, pathlib, subprocess\n"
+        "import json, os, pathlib, subprocess, time\n"
         "data = {'gpu_util_pct': None, 'vram_used_mib': None, 'vram_total_mib': None, 'power_w': None, "
-        "'syn_lines': None, 'ext_lines': None}\n"
+        "'cpu_util_pct': None, 'load1': None, 'syn_lines': None, 'ext_lines': None}\n"
         "try:\n"
         "    smi = subprocess.check_output(['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total,power.draw', "
         "'--format=csv,noheader,nounits'], text=True, timeout=15).strip().splitlines()[0]\n"
@@ -167,6 +167,20 @@ def default_remote_probe(job_name: str) -> dict[str, Any]:
         "        data['power_w'] = float(parts[3])\n"
         "except Exception as exc:\n"
         "    data['smi_error'] = str(exc)\n"
+        "try:\n"
+        "    def _read_cpu():\n"
+        "        vals = [int(x) for x in pathlib.Path('/proc/stat').read_text().splitlines()[0].split()[1:]]\n"
+        "        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)\n"
+        "        return sum(vals), idle\n"
+        "    t1, i1 = _read_cpu()\n"
+        "    time.sleep(0.4)\n"
+        "    t2, i2 = _read_cpu()\n"
+        "    dt = t2 - t1\n"
+        "    if dt > 0:\n"
+        "        data['cpu_util_pct'] = round(max(0.0, min(100.0, 100.0 * (1.0 - (i2 - i1) / dt))), 1)\n"
+        "    data['load1'] = round(float(os.getloadavg()[0]), 2)\n"
+        "except Exception:\n"
+        "    pass\n"
         f"if {job_name!r} == 'clipmaker_m6_wave1':\n"
         "    syn = pathlib.Path('/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/datasets/synthetic_scorecard_tier2.jsonl')\n"
         "    ext = pathlib.Path('/content/drive/MyDrive/ClipMaker_ML/m6_viral_scorer/datasets/tier2_cache/tier2_extracted.jsonl')\n"
@@ -182,7 +196,7 @@ def default_remote_probe(job_name: str) -> dict[str, Any]:
     )
     runner = ColabRunner(worker_id=1, config_path_override=WATCHDOG_RO_CONFIG_WSL)
     try:
-        res = runner._exec_inline(WATCHDOG_RO_SESSION, remote_code, timeout_s=45.0)
+        res = runner._exec_inline(WATCHDOG_RO_SESSION, remote_code, timeout_s=60.0)
     except ColabRunnerError as exc:
         return {"endpoint": endpoint, "probe_error": str(exc)[:160]}
 
@@ -284,7 +298,8 @@ def run_check(
     log_slice = ""
     fatal_marker: str | None = None
     if active_job is not None:
-        log_bytes, log_slice = _current_run_log_slice(Path(logs_dir) / f"job_{active_job.name}.log")
+        _, log_slice = _current_run_log_slice(Path(logs_dir) / f"job_{active_job.name}.log")
+        log_bytes = sum(_current_run_log_slice(Path(logs_dir) / f"job_{j.name}.log")[0] for j in running_jobs)
         fatal_marker = _find_fatal_marker(log_slice, allow_dl_warn=True)
         if fatal_marker:
             reasons.append(f"LOG:{fatal_marker}")
@@ -299,8 +314,11 @@ def run_check(
     vram_used = remote.get("vram_used_mib")
     vram_total = remote.get("vram_total_mib")
     power_w = remote.get("power_w")
+    cpu_util = remote.get("cpu_util_pct")
+    prev_silent_cpu = int(prev.get("silent_cpu_checks") or 0)
 
     consecutive_stalls = 0
+    silent_cpu_checks = 0
     if active_job is not None and prev.get("last_job") == active_job.name:
         prev_stalls = int(prev.get("consecutive_stalls") or 0)
         prev_syn = prev.get("last_syn_lines")
@@ -310,12 +328,22 @@ def run_check(
 
         if in_m6_extract_cell and syn_lines is not None and prev_syn is not None:
             progressed = int(syn_lines) > int(prev_syn)
+            silent_cpu_checks = 0
         elif not no_remote and gpu_util is not None and gpu_util > 5.0:
             progressed = True
+            silent_cpu_checks = 0
+        elif prev_bytes is not None and log_bytes > int(prev_bytes):
+            progressed = True
+            silent_cpu_checks = 0
+        elif not no_remote and cpu_util is not None and float(cpu_util) >= 25.0 and prev_silent_cpu < 6:
+            progressed = True
+            silent_cpu_checks = prev_silent_cpu + 1
         elif prev_bytes is not None:
-            progressed = log_bytes > int(prev_bytes)
+            progressed = False
+            silent_cpu_checks = prev_silent_cpu
         else:
             progressed = True
+            silent_cpu_checks = 0
 
         consecutive_stalls = 0 if progressed else (prev_stalls + 1)
         if consecutive_stalls >= 2:
@@ -342,6 +370,8 @@ def run_check(
         vram_str = f"{int(vram_used)}/{int(vram_total)}MiB" if vram_total is not None else f"{int(vram_used)}MiB"
         pw_str = f" {power_w:.0f}W" if power_w is not None else ""
         details.append(f"gpu={gpu_util:.0f}% {vram_str}{pw_str}")
+    if cpu_util is not None:
+        details.append(f"cpu={cpu_util:.0f}%")
     if "balance" in usage:
         rate_str = f"@{usage['rate']:.2f}/h" if "rate" in usage else ""
         details.append(f"cu={usage['balance']:.2f}{rate_str}")
@@ -361,6 +391,7 @@ def run_check(
         "last_ext_lines": ext_lines,
         "last_log_bytes": log_bytes,
         "consecutive_stalls": consecutive_stalls,
+        "silent_cpu_checks": silent_cpu_checks,
         "last_endpoint": remote.get("endpoint") or prev.get("last_endpoint"),
     }
     _save_state(state_path, new_state)

@@ -199,8 +199,16 @@ class G4Daemon:
                     slot_runner.release_kernel_vram(slot_session)
                 except Exception as vram_exc:
                     self._log(f"Warning during release_kernel_vram for '{slot_job.name}': {vram_exc}")
+                self._log(
+                    f"Packed slot {slot_idx} '{slot_job.name}' finished body "
+                    f"(downloaded {len(downloaded)} file(s)); awaiting batch completion."
+                )
                 return slot_job, slot_log, downloaded, None
             except Exception as exc:
+                self._log(
+                    f"Packed slot {slot_idx} '{slot_job.name}' raised "
+                    f"{type(exc).__name__}: {str(exc)[:300]}"
+                )
                 return slot_job, slot_log, None, exc
             finally:
                 if is_cloned:

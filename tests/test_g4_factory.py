@@ -851,6 +851,10 @@ def test_daemon_packs_compatible_jobs_on_single_vm_with_single_cu_charge(tmp_pat
     assert "meta_p1" in ledger[0]["job_name"] and "deeplob_p2" in ledger[0]["job_name"] and "fail_p3" in ledger[0]["job_name"]
     assert db.total_cu_used() == pytest.approx(float(ledger[0]["estimated_cu"]))
 
+    daemon_log_text = (tmp_path / "logs" / "daemon_w1.log").read_text(encoding="utf-8")
+    assert "finished body" in daemon_log_text
+    assert "raised" in daemon_log_text
+
 
 def test_watchdog_ok_stall_and_summary(tmp_path: Path) -> None:
     from datetime import datetime, timedelta
@@ -1180,5 +1184,113 @@ def test_data_feeder_skips_failed_and_cancelled_by_default(tmp_path: Path) -> No
     retried = inspect_or_feed(db=db, catalog_path=cat_path, dry_run=False, include_failed=True)
     assert {r.name: r.state for r in retried} == {"fail_job": "enqueued", "cancel_job": "enqueued"}
     assert db.get_job("fail_job").status == "pending"
+
+
+def test_watchdog_cpu_activity_avoids_false_stall_and_still_catches_idle_hang(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+    from factory.watchdog import run_check
+
+    db = QueueDB(tmp_path / "wd_cpu.sqlite3")
+    db.enqueue_job(name="primary_job", project="CrunchDAO", script_path="train.py", gpu="G4")
+    db.enqueue_job(name="sibling_job", project="QuantBot", script_path="sib.py", gpu="G4")
+    j1 = db.claim_next_job(1)
+    j2 = db.claim_next_job(1)
+    assert j1 is not None and j2 is not None
+
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    log_path = logs_dir / "watchdog.log"
+    state_path = tmp_path / "watchdog_state.json"
+    pid_file = tmp_path / "worker_1.pid"
+    pid_file.write_text("12345\n", encoding="utf-8")
+    primary_log = logs_dir / "job_primary_job.log"
+    sibling_log = logs_dir / "job_sibling_job.log"
+    primary_log.write_text("[colab] Parsing notebook 'train.py'...\nfold 0\n", encoding="utf-8")
+    sibling_log.write_text("init\n", encoding="utf-8")
+
+    t0 = datetime(2026, 12, 19, 21, 0)
+    tick = {"i": 0}
+    cpu_val = {"pct": 85.0}
+
+    def now_fn() -> datetime:
+        return t0 + timedelta(minutes=5 * tick["i"])
+
+    def usage_probe() -> dict[str, Any]:
+        return {"balance": 2080.0, "rate": 13.10, "active_assignments": 1}
+
+    def remote_probe(_job_name: str) -> dict[str, Any]:
+        return {
+            "endpoint": "gpu-a100-live",
+            "gpu_util_pct": 0.0,
+            "vram_used_mib": 12000.0,
+            "vram_total_mib": 81920.0,
+            "power_w": 62.0,
+            "cpu_util_pct": cpu_val["pct"],
+            "load1": 4.2,
+        }
+
+    def check() -> dict[str, Any]:
+        res = run_check(
+            db=db,
+            pid_file=pid_file,
+            logs_dir=logs_dir,
+            log_path=log_path,
+            state_path=state_path,
+            now_fn=now_fn,
+            pid_alive_fn=lambda _p: True,
+            usage_probe_fn=usage_probe,
+            remote_probe_fn=remote_probe,
+        )
+        tick["i"] += 1
+        return res
+
+    # Tick 0 baseline + ticks 1..6 (30 min silent CPU at 85%) stay OK with stalls=0 and report cpu=85%.
+    for _ in range(7):
+        res = check()
+        assert res["ok"] is True and res["consecutive_stalls"] == 0, res
+        assert "cpu=85%" in res["line"]
+
+    # Exceeding the 30-min silent CPU cap starts counting stalls and flags BAD STALLED on tick 8.
+    r7 = check()
+    assert r7["ok"] is True and r7["consecutive_stalls"] == 1, r7
+    r8 = check()
+    assert r8["ok"] is False and "STALLED" in r8["reasons"] and r8["consecutive_stalls"] == 2, r8
+
+    # Sibling running-job log byte growth resets stalls back to 0.
+    sibling_log.write_text("init\nstep 1 finished\n", encoding="utf-8")
+    r_sib = check()
+    assert r_sib["ok"] is True and r_sib["consecutive_stalls"] == 0, r_sib
+
+    # Low CPU (2%) with flat logs flags BAD STALLED on tick 2.
+    cpu_val["pct"] = 2.0
+    r_low1 = check()
+    assert r_low1["ok"] is True and r_low1["consecutive_stalls"] == 1, r_low1
+    r_low2 = check()
+    assert r_low2["ok"] is False and "STALLED" in r_low2["reasons"] and r_low2["consecutive_stalls"] == 2, r_low2
+
+
+def test_exec_inline_retries_transient_timeout_not_auth(tmp_path: Path) -> None:
+    calls: list[list[str]] = []
+
+    def flaky_timeout_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        calls.append(list(args))
+        if len(calls) == 1:
+            raise ColabRunnerError("Command timed out after 150.0s: colab exec ...")
+        return CommandResult(0, "ok\n", "")
+
+    runner = ColabRunner(worker_id=1, command_runner=flaky_timeout_runner, logs_dir=tmp_path / "logs")
+    res = runner._exec_inline("g4_factory_w1", "print('ok')\n", timeout_s=120.0, retries=1)
+    assert res.returncode == 0 and len(calls) == 2
+
+    auth_calls: list[list[str]] = []
+
+    def auth_fail_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        auth_calls.append(list(args))
+        return CommandResult(1, "", "HTTP 403 Forbidden")
+
+    auth_runner = ColabRunner(worker_id=1, command_runner=auth_fail_runner, logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabAuthError):
+        auth_runner._exec_inline("g4_factory_w1", "print('ok')\n", timeout_s=120.0, retries=2)
+    assert len(auth_calls) == 1
 
 

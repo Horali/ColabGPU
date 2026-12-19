@@ -590,7 +590,14 @@ class ColabRunner:
         assert last_err is not None
         raise last_err
 
-    def _exec_inline(self, session: str, python_code: str, *, timeout_s: float = 120.0) -> CommandResult:
+    def _exec_inline(
+        self,
+        session: str,
+        python_code: str,
+        *,
+        timeout_s: float = 120.0,
+        retries: int = 0,
+    ) -> CommandResult:
         """Execute a short Python snippet by writing a temp file in ``logs/`` (no shell escaping bugs)."""
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
@@ -605,12 +612,21 @@ class ColabRunner:
             tmp_path = Path(tf.name)
         try:
             wsl_file = win_to_wsl_path(tmp_path)
-            return self._invoke(
-                ["exec", "-s", session, "--timeout", str(int(timeout_s)), "-f", wsl_file],
-                use_worker_config=True,
-                timeout_s=timeout_s + 30.0,
-                check=True,
-            )
+            max_attempts = max(0, int(retries)) + 1
+            for attempt in range(max_attempts):
+                try:
+                    return self._invoke(
+                        ["exec", "-s", session, "--timeout", str(int(timeout_s)), "-f", wsl_file],
+                        use_worker_config=True,
+                        timeout_s=timeout_s + 30.0,
+                        check=True,
+                    )
+                except (ColabAuthError, ColabSessionLostError):
+                    raise
+                except ColabRunnerError as exc:
+                    if attempt >= max_attempts - 1 or "timed out" not in str(exc).lower():
+                        raise
+            raise AssertionError("unreachable")
         finally:
             tmp_path.unlink(missing_ok=True)
 
@@ -642,7 +658,7 @@ class ColabRunner:
             "    print(f'[headless] drive.mount skipped; local workspace at {mountpoint}')\n"
             "_gd.mount = _headless_mount\n"
         )
-        self._exec_inline(session, code, timeout_s=60.0)
+        self._exec_inline(session, code, timeout_s=120.0, retries=1)
 
     def _resolve_local_upload_targets(self, upload_paths: Sequence[str]) -> list[Path]:
         resolved: list[Path] = []
@@ -675,7 +691,7 @@ class ColabRunner:
             return []
 
         mkdir_code = f"import pathlib; pathlib.Path({remote_dir!r}).mkdir(parents=True, exist_ok=True)"
-        self._exec_inline(session, mkdir_code, timeout_s=60.0)
+        self._exec_inline(session, mkdir_code, timeout_s=120.0, retries=1)
 
         uploaded: list[str] = []
         for item in targets:
@@ -699,7 +715,7 @@ class ColabRunner:
                         f"dst = pathlib.Path({bundles_dest!r}); dst.parent.mkdir(parents=True, exist_ok=True)\n"
                         f"shutil.copy2({remote_target!r}, dst)\n"
                     )
-                    self._exec_inline(session, copy_code, timeout_s=120.0)
+                    self._exec_inline(session, copy_code, timeout_s=180.0, retries=1)
             elif item.is_dir():
                 self.logs_dir.mkdir(parents=True, exist_ok=True)
                 with tempfile.NamedTemporaryFile(
@@ -813,7 +829,7 @@ class ColabRunner:
                 "    for rp in parts:\n"
                 "        pathlib.Path(rp).unlink(missing_ok=True)\n"
             )
-            self._exec_inline(session, reassemble_code, timeout_s=300.0)
+            self._exec_inline(session, reassemble_code, timeout_s=420.0)
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
