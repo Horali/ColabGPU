@@ -38,3 +38,4 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 
 ## Active tasks
 - [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.
+- [ColabGPU Live Web Dashboard](handoffs/colab-web-dashboard.md) — local web UI for GPU/CPU sessions, progress/ETA, telemetry charts, finished exports, and live logs (branch `feat/colab-dashboard`).
