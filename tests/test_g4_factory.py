@@ -10,6 +10,7 @@ from typing import Any, Sequence
 import pytest
 
 from factory.colab_runner import (
+    ColabAuthError,
     ColabCapacityError,
     ColabRunner,
     ColabRunnerError,
@@ -18,6 +19,9 @@ from factory.colab_runner import (
     WrongGpuError,
     classify_gpu_tier,
     is_approved_gpu,
+    matches_auth_error,
+    matches_capacity_error,
+    matches_session_lost,
     parse_nvidia_smi_vram_gb,
     win_to_wsl_path,
     wsl_to_win_path,
@@ -1007,4 +1011,110 @@ def test_release_kernel_vram_runs_cleanup_and_ignores_errors(tmp_path: Path) -> 
 
     runner_err = ColabRunner(worker_id=1, command_runner=boom_runner, logs_dir=tmp_path / "logs")
     runner_err.release_kernel_vram("g4_factory_w1")
+
+
+def test_exec_notebook_stdout_numbers_do_not_trigger_false_auth_or_session_teardown(tmp_path: Path) -> None:
+    noisy_stdout = "\n".join(
+        [
+            "[colab] Parsing notebook '/tmp/staged.ipynb'...",
+            "S2 Tick Regimes: {'mid_tick': 118403, 'wide': 4012, 'calm': 40499}",
+            "File not found: optional_cache.csv",
+            "TypeError: expected np.ndarray (got Tensor)",
+            "[colab] Saving notebook with outputs to '/tmp/out.ipynb'...",
+        ]
+    )
+
+    def exec_fail_runner(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        cmd = list(args)
+        subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+        if subcmd == "exec":
+            return CommandResult(1, noisy_stdout, "")
+        return CommandResult(0, "", "")
+
+    runner = ColabRunner(worker_id=1, command_runner=exec_fail_runner, logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabRunnerError) as exc_info:
+        runner._invoke(["exec", "-s", "g4_factory_w1", "-f", "/tmp/staged.ipynb"], timeout_s=60.0)
+    assert not isinstance(exc_info.value, (ColabAuthError, ColabSessionLostError))
+
+    # Even without the saving-notebook marker, arbitrary notebook stdout must not trip auth/session errors.
+    def exec_fail_no_marker(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        return CommandResult(1, "{'mid_tick': 118403}\nFile not found: foo.csv\n", "")
+
+    runner_nm = ColabRunner(worker_id=1, command_runner=exec_fail_no_marker, logs_dir=tmp_path / "logs")
+    with pytest.raises(ColabRunnerError) as exc_nm:
+        runner_nm._invoke(["exec", "-s", "g4_factory_w1", "-f", "/tmp/staged.ipynb"], timeout_s=60.0)
+    assert not isinstance(exc_nm.value, (ColabAuthError, ColabSessionLostError))
+
+    # Daemon must keep the warm VM alive and keep auth_blocked=False on notebook script errors.
+    db = QueueDB(tmp_path / "q.sqlite3")
+    db.init_db()
+    job_id = db.enqueue_job(
+        name="nb_err_118403",
+        project="QuantBot",
+        script_path=str(tmp_path / "job.ipynb"),
+        gpu="G4",
+    )
+    (tmp_path / "job.ipynb").write_text('{"cells": []}', encoding="utf-8")
+    rec = RecordingWslRunner()
+
+    def wrapped_rec(args: Sequence[str], *, timeout_s: float | None = None, log_file: Path | None = None) -> CommandResult:
+        cmd = list(args)
+        subcmd = cmd[3] if len(cmd) > 3 and cmd[1] == "--config" else cmd[1]
+        if subcmd == "exec":
+            f_idx = cmd.index("-f") + 1 if "-f" in cmd else -1
+            content = wsl_to_win_path(cmd[f_idx]).read_text(encoding="utf-8") if f_idx >= 0 else ""
+            if "nvidia-smi" not in content and "google.colab.drive" not in content and "mkdir(parents=True" not in content and "__DL_JSON__" not in content:
+                return CommandResult(1, noisy_stdout, "")
+        return rec(args, timeout_s=timeout_s, log_file=log_file)
+
+    daemon = G4Daemon(
+        db=db,
+        runner=ColabRunner(worker_id=1, command_runner=wrapped_rec, logs_dir=tmp_path / "logs"),
+        worker_id=1,
+        cu_cap=100.0,
+        idle_stop_min=5.0,
+        clock=FakeClock(),
+        sleeper=lambda _s: None,
+        logs_dir=tmp_path / "logs",
+    )
+    assert daemon.step() == "worked"
+    assert daemon.auth_blocked is False
+    assert daemon.vm_active is True
+    assert db.get_job("nb_err_118403").status == "pending"
+    assert not any(c[3] == "stop" for c in rec.calls if len(c) > 3 and c[1] == "--config")
+
+
+def test_real_auth_and_session_lost_errors_still_match() -> None:
+    assert matches_auth_error("HTTP 403 Forbidden")
+    assert matches_auth_error("status=403 access denied")
+    assert matches_auth_error("invalid_grant: Token has been expired or revoked")
+    assert not matches_auth_error("S2 Tick Regimes: {'mid_tick': 118403}")
+
+    assert matches_session_lost("HTTP 401 Unauthorized")
+    assert matches_session_lost("HTTP 404 Not Found")
+    assert matches_session_lost("[colab] Session appears to be lost (404)")
+    assert not matches_session_lost("File not found: foo.csv")
+    assert not matches_session_lost("value=404123")
+
+    assert matches_capacity_error("Backend returned HTTP 503 while allocating H100")
+    assert not matches_capacity_error("count=15032")
+
+    auth_samples = ("HTTP 403 Forbidden", "invalid_grant: bad refresh token")
+    for sample in auth_samples:
+        r = ColabRunner(
+            worker_id=1,
+            command_runner=lambda _a, _s=sample, timeout_s=None, log_file=None: CommandResult(1, "", _s),
+        )
+        with pytest.raises(ColabAuthError):
+            r._invoke(["usage"], timeout_s=30.0)
+
+    lost_samples = ("HTTP 401 Unauthorized", "HTTP 404 Not Found", "[colab] Session appears to be lost (404)")
+    for sample in lost_samples:
+        r = ColabRunner(
+            worker_id=1,
+            command_runner=lambda _a, _s=sample, timeout_s=None, log_file=None: CommandResult(1, "", _s),
+        )
+        with pytest.raises(ColabSessionLostError):
+            r._invoke(["exec", "-s", "g4_factory_w1", "-f", "/tmp/a.ipynb"], timeout_s=30.0)
+
 

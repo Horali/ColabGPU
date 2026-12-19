@@ -40,18 +40,20 @@ _FORBIDDEN_DRIVE_NAMES: tuple[str, ...] = ("mlbb-bbai-lab", "mlbb_bbai_colab_pac
 _WIN_DRIVE_RE = re.compile(r"^([a-zA-Z]):[\\/](.*)$")
 _WSL_MOUNT_RE = re.compile(r"^/mnt/([a-zA-Z])/(.*)$")
 
-_SESSION_LOST_PATTERNS: tuple[str, ...] = (
+_SESSION_LOST_PHRASES: tuple[str, ...] = (
     "session not found",
     "appears to be lost",
-    "404",
-    "401",
-    "not found",
     "no active sessions",
+    "runtime not found",
+    "session expired",
 )
-_CAPACITY_PATTERNS: tuple[str, ...] = (
-    "502",
-    "503",
-    "504",
+_SESSION_LOST_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:http(?:/[\d.]+)?\s+|status(?:\s+code)?[:=\s]+|returned\s+|\()40[14]\b", re.I),
+    re.compile(r"\b404\s+not\s+found\b", re.I),
+    re.compile(r"\b401\s+unauthorized\b", re.I),
+    re.compile(r"session\s+['\"][^'\"]+['\"]\s+not\s+found", re.I),
+)
+_CAPACITY_PHRASES: tuple[str, ...] = (
     "service unavailable",
     "capacity",
     "unavailable",
@@ -59,15 +61,65 @@ _CAPACITY_PATTERNS: tuple[str, ...] = (
     "no gpu",
     "timed out",
     "timeout",
-    "400",
 )
-_AUTH_ERROR_PATTERNS: tuple[str, ...] = (
+_CAPACITY_STATUS_RE = re.compile(
+    r"(?:http(?:/[\d.]+)?\s+|status(?:\s+code)?[:=\s]+|returned\s+|^|\s)(?:400|502|503|504)\b",
+    re.I,
+)
+_AUTH_ERROR_PHRASES: tuple[str, ...] = (
     "enter the authorization code",
     "no valid default credentials",
     "invalid_grant",
     "could not refresh",
-    "403",
+    "access_denied",
+    "403 forbidden",
 )
+_AUTH_ERROR_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:http(?:/[\d.]+)?\s+|status(?:\s+code)?[:=\s]+|returned\s+)403\b", re.I),
+    re.compile(r"\b403\s+(?:forbidden|client\s+error)\b", re.I),
+)
+_CLI_ERROR_LINE_PREFIXES: tuple[str, ...] = (
+    "[colab]",
+    "colabrequesterror",
+    "httperror",
+    "error:",
+)
+
+
+def matches_auth_error(text: str) -> bool:
+    """Return True only for explicit Colab OAuth/HTTP 403 authentication errors."""
+    low = (text or "").lower()
+    if any(p in low for p in _AUTH_ERROR_PHRASES):
+        return True
+    return any(rx.search(low) for rx in _AUTH_ERROR_RES)
+
+
+def matches_session_lost(text: str) -> bool:
+    """Return True only for explicit Colab session-lost or HTTP 401/404 errors."""
+    low = (text or "").lower()
+    if any(p in low for p in _SESSION_LOST_PHRASES):
+        return True
+    return any(rx.search(low) for rx in _SESSION_LOST_RES)
+
+
+def matches_capacity_error(text: str) -> bool:
+    """Return True for Colab GPU capacity exhaustion or HTTP 400/502/503/504 errors."""
+    low = (text or "").lower()
+    if any(p in low for p in _CAPACITY_PHRASES):
+        return True
+    return bool(_CAPACITY_STATUS_RE.search(low))
+
+
+def _extract_cli_diagnostic_text(res: CommandResult) -> str:
+    """Filter ``colab exec`` output down to stderr and CLI diagnostic lines (ignore notebook stdout)."""
+    parts: list[str] = []
+    if res.stderr:
+        parts.append(res.stderr)
+    for line in (res.stdout or "").splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(_CLI_ERROR_LINE_PREFIXES):
+            parts.append(stripped)
+    return "\n".join(parts)
 
 
 class ColabRunnerError(RuntimeError):
@@ -304,10 +356,14 @@ class ColabRunner:
         cmd = self._build_cmd(subargs, use_worker_config=use_worker_config)
         res = self._run(cmd, timeout_s=timeout_s, log_file=log_file)
         if check and res.returncode != 0:
-            low = res.combined.lower()
-            if any(p in low for p in _AUTH_ERROR_PATTERNS):
+            is_exec = bool(subargs and subargs[0] == "exec")
+            combined_low = res.combined.lower()
+            if is_exec and "[colab] saving notebook with outputs" in combined_low:
+                raise ColabRunnerError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.combined}")
+            diag = _extract_cli_diagnostic_text(res) if is_exec else res.combined
+            if matches_auth_error(diag):
                 raise ColabAuthError(f"Colab authentication required or expired. Run .\\g4.ps1 auth.\n{res.combined}")
-            if any(p in low for p in _SESSION_LOST_PATTERNS):
+            if matches_session_lost(diag):
                 raise ColabSessionLostError(f"Colab session lost/404: {res.combined}")
             raise ColabRunnerError(f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n{res.combined}")
         return res
@@ -480,7 +536,7 @@ class ColabRunner:
             raise
         except ColabRunnerError as exc:
             status = CommandResult(1, "", str(exc))
-        if status.returncode == 0 and not any(p in status.combined.lower() for p in _SESSION_LOST_PATTERNS):
+        if status.returncode == 0 and not matches_session_lost(status.combined):
             try:
                 return self.verify_gpu_or_abort(session, min_vram_gb=min_vram_gb)
             except (ColabSessionLostError, ColabCapacityError):
@@ -526,7 +582,7 @@ class ColabRunner:
             except ColabRunnerError as exc:
                 last_err = exc
                 low = str(exc).lower()
-                if any(p in low for p in _CAPACITY_PATTERNS):
+                if matches_capacity_error(str(exc)):
                     if (cand, high_mem) != candidates[-1]:
                         continue
                     raise ColabCapacityError(str(exc)) from exc
