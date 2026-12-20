@@ -1,6 +1,6 @@
 Status: active
-Needs user: Sign back in to horalixscripts11@gmail.com in Chrome if headless H100/G4 keeps hitting HTTP 503
-Updated: 2026-12-20 18:15
+Needs user: no
+Updated: 2026-12-20 18:47
 Agent: T3 Code, Gemini Neon (xhigh), ColabGPU Operator
 Touches: MLCompetitions
 
@@ -8,11 +8,13 @@ Touches: MLCompetitions
 Train Priority-2 reusable domain base models (`domain_fin_news_shock_base_v1` and `domain_forecasting_base_v1`) on `horalixscripts11` `Worker 1` (`--prefer-h100`, `H100 -> G4`) now that `ClipMaker` (`id=14`) and `DataCrunch #2` Round 50 are complete.
 
 ## Current state
-- **Enqueued on `Worker 1` (`PID 48108`, `--prefer-h100`):**
-  - `id=18`: `domain_fin_news_shock_base_v1` (`priority=80`, `H100 -> G4`, `~90 CU`, `f3ac75d`).
-  - `id=19`: `domain_forecasting_base_v1` (`priority=85`, `H100 -> G4`, `~150 CU`, `bb96088`).
-- `Worker 1` hit headless `HTTP 503` backoff (`300s`, Issue `#273`). `horalixscripts11@gmail.com` is currently signed out in Chrome; signing back in lets us adopt an `H100` or `G4` tab immediately.
-- Both `horalixscripts11` High-RAM CPU slots (`2/2`) are live via WMI (`dc2_exact_a` for `slot0,slot4,slot3`; `dc2_exact_b` for `slot2`). `xscripts5` and `anwar` are stopped (`0/3`, `0.00 CU/hr`).
+- **`horalixscripts11` (`main`, `3/3` active, `12.87 CU/hr`, `1,885.5 CU` remaining):**
+  - **Big GPU (`Worker 1`, `PID 47400`, `--prefer-h100`):** Adopted live `G4` (`NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB`, `gpu-g4-s-euw4a3-3ddh5uwust3av`) after `H100` returned `HTTP 400`.
+    - `id=18`: `domain_fin_news_shock_base_v1` (`priority=80`, `~90 CU`, `f3ac75d`) — **`running`**.
+    - `id=19`: `domain_forecasting_base_v1` (`priority=85`, `~150 CU`, `bb96088`) — **`pending`** (next up automatically).
+  - **High-RAM CPU #1 (`dc2_exact_a`, `PID 3704`, silent `pythonw.exe`):** `114/114` chunks uploaded (`SHA-256` verified), starting exact 637m validation (`slot0`, `slot4`, `slot3`).
+  - **High-RAM CPU #2 (`dc2_exact_b`, `PID 39504`, silent `pythonw.exe`):** Uploading bundle for `slot2_neural_tabm_v5`.
+- **`xscripts5` & `anwar`:** Both stopped (`0/3`, `0.00 CU/hr`) per user rule.
 
 ## Next steps
 1. Wait until `ClipMaker` (`id=14`) finishes and `DataCrunch #2` Round 50 (`dc2_top1_gpu1`, `id=15`, plus follow-ups) completes.
