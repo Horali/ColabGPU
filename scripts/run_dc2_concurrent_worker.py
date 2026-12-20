@@ -95,6 +95,9 @@ def _home_assert_expr(account: str) -> str:
     return "assert not os.environ.get('HOME', '').endswith('xscripts5') and not os.environ.get('HOME', '').endswith('anwar'), os.environ.get('HOME')"
 
 
+_NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _run_wsl_lf(bash_script: str, *, timeout_s: float = 120.0) -> subprocess.CompletedProcess[str]:
     lf_script = "set -euo pipefail\n" + bash_script.replace("\r\n", "\n").lstrip("\n")
     b64 = base64.b64encode(lf_script.encode("utf-8")).decode("ascii")
@@ -106,6 +109,7 @@ def _run_wsl_lf(bash_script: str, *, timeout_s: float = 120.0) -> subprocess.Com
         errors="replace",
         timeout=timeout_s,
         stdin=subprocess.DEVNULL,
+        creationflags=_NO_WINDOW_FLAGS,
     )
 
 
@@ -762,14 +766,32 @@ RESUMABLE_CHUNK_RETRIES = 12
 
 
 def _pid_alive_win(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            # Error 5 (ACCESS_DENIED) means process exists; Error 87 (INVALID_PARAMETER) means not found.
+            return ctypes.get_last_error() == 5
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return exit_code.value == STILL_ACTIVE
+            return True
+        finally:
+            kernel32.CloseHandle(handle)
     try:
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'ALIVE' }}"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return "ALIVE" in r.stdout
-    except Exception:
+        import os
+
+        os.kill(pid, 0)
         return True
+    except OSError:
+        return False
 
 
 def _acquire_upload_lock(name: str, log_fn) -> None:

@@ -265,22 +265,37 @@ def main() -> int:
             f"[start] name={args.name} account={args.account} session={args.session} "
             f"config={config_wsl} slots={slots} threads={args.threads}"
         )
-        runner._invoke(
-            ["new", "-s", args.session, "--high-mem"],
-            use_worker_config=True,
-            timeout_s=180.0,
-            check=True,
-        )
-        provisioned = True
-        probe_res = runner._exec_inline(
-            args.session,
+        probe_code = (
             "import os, pathlib\n"
             "kb = int(next(l for l in pathlib.Path('/proc/meminfo').read_text().splitlines() "
             "if l.startswith('MemTotal:')).split()[1])\n"
-            "print(f'cpus={os.cpu_count()} ram_gib={kb / (1024 * 1024):.2f}')\n",
-            timeout_s=60.0,
-            retries=1,
+            "print(f'cpus={os.cpu_count()} ram_gib={kb / (1024 * 1024):.2f}')\n"
         )
+        probe_res = None
+        try:
+            probe_res = runner._exec_inline(args.session, probe_code, timeout_s=30.0, retries=0)
+            if "ram_gib=" in (probe_res.stdout or ""):
+                _log(f"[cpu reuse] Reusing live session {args.session}.")
+                provisioned = True
+            else:
+                probe_res = None
+        except Exception:
+            probe_res = None
+
+        if probe_res is None:
+            runner._invoke(
+                ["new", "-s", args.session, "--high-mem"],
+                use_worker_config=True,
+                timeout_s=180.0,
+                check=True,
+            )
+            provisioned = True
+            probe_res = runner._exec_inline(
+                args.session,
+                probe_code,
+                timeout_s=60.0,
+                retries=1,
+            )
         hw_desc = (probe_res.stdout or "").strip()
         _log(f"[cpu ready] {hw_desc}")
         m_ram = re.search(r"ram_gib=([0-9.]+)", hw_desc)
