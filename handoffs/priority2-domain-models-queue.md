@@ -1,15 +1,18 @@
-Status: waiting
-Needs user: no
-Updated: 2026-12-20 07:25
-Agent: T3 Code, Orchestrator (Neon), ColabGPU Operator
+Status: active
+Needs user: Sign back in to horalixscripts11@gmail.com in Chrome if headless H100/G4 keeps hitting HTTP 503
+Updated: 2026-12-20 18:15
+Agent: T3 Code, Gemini Neon (xhigh), ColabGPU Operator
 Touches: MLCompetitions
 
 ## Goal and why
-Hold Priority-2 reusable domain base models (`domain_fin_news_shock_base_v1` and `domain_forecasting_base_v1`) strictly until `ClipMaker` (`id=14`) and `DataCrunch #2` Round 50 (`19:00 WIB` cutoff) finish, then enqueue them on `Worker 1` (`--prefer-h100`, `< 75 GB` -> `H100 -> G4`).
+Train Priority-2 reusable domain base models (`domain_fin_news_shock_base_v1` and `domain_forecasting_base_v1`) on `horalixscripts11` `Worker 1` (`--prefer-h100`, `H100 -> G4`) now that `ClipMaker` (`id=14`) and `DataCrunch #2` Round 50 are complete.
 
 ## Current state
-- **`domain_fin_news_shock_base_v1` READY & VERIFIED** (`MLCompetitions` branch `feat/domain-base-models` @ `f3ac75d`, bundle `45,649,838` bytes, `24` entries, `testzip()=None`, SHA-256 `d0639bc37db87c7fe4a4a416b03d12aa6fbb9f055a2af8e0a341de63bc26a99c`). Held off `g4_factory.sqlite3` until DataCrunch #2 Round 50 finishes.
-- **`domain_forecasting_base_v1` READY & VERIFIED** (`MLCompetitions` branch `feat/domain-base-models` @ `bb96088`, bundle `15,307,623` bytes, `24` entries, `testzip()=None`, SHA-256 `c61ae059629b6de75f93a646041a50facfbe6e27fe2e02d29b78f4173c2ca15e`). Held off `g4_factory.sqlite3` until DataCrunch #2 Round 50 finishes.
+- **Enqueued on `Worker 1` (`PID 48108`, `--prefer-h100`):**
+  - `id=18`: `domain_fin_news_shock_base_v1` (`priority=80`, `H100 -> G4`, `~90 CU`, `f3ac75d`).
+  - `id=19`: `domain_forecasting_base_v1` (`priority=85`, `H100 -> G4`, `~150 CU`, `bb96088`).
+- `Worker 1` hit headless `HTTP 503` backoff (`300s`, Issue `#273`). `horalixscripts11@gmail.com` is currently signed out in Chrome; signing back in lets us adopt an `H100` or `G4` tab immediately.
+- Both `horalixscripts11` High-RAM CPU slots (`2/2`) are live via WMI (`dc2_exact_a` for `slot0,slot4,slot3`; `dc2_exact_b` for `slot2`). `xscripts5` and `anwar` are stopped (`0/3`, `0.00 CU/hr`).
 
 ## Next steps
 1. Wait until `ClipMaker` (`id=14`) finishes and `DataCrunch #2` Round 50 (`dc2_top1_gpu1`, `id=15`, plus follow-ups) completes.
