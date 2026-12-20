@@ -1,6 +1,6 @@
-Status: active
+Status: takeover_in_progress
 Needs user: no
-Updated: 2026-12-20 14:46
+Updated: 2026-12-20 14:47
 Agent: T3 Code, Orchestrator (Neon Pro), DC2 Takeover Watcher
 Touches: CrunchDAO
 ScheduledTaskId: scheduled-task:d93bf547-670b-46bc-b0f8-363ebcf119a6
@@ -10,10 +10,10 @@ Monitor DataCrunch #2 on `Ultra3` every 5 minutes (`freshSession=true`). Use a 2
 - **Tier 1 (`active` -> `opus_active`):** On `Ultra3` Gemini 5hr quota/capacity hit, switch `95dce637...` to `Ultra3` Claude Opus 5.5 High (`claude-opus-5-5`, `thought_level: "high"`) and keep this watcher enabled.
 - **Tier 2 (`opus_active` -> `takeover_in_progress`):** Only if `Ultra3` Claude Opus 5.5 also hits quota/capacity, pause this watcher and delegate to `opencode_api` (`opencode-go/deepseek-v4.1-flash`, `variant: "max"`).
 
-## Current state (2026-12-20 14:46 WIB)
+## Current state (2026-12-20 14:47 WIB)
 - All 3 `MetaculusBot` `Ultra3` threads paused (`603b9847`, `b066946f`, `152a9b0c`); `Astra` (`7379bfa5`) untouched (`completed`).
-- Watched DC2 threads (no quota hit yet):
-  1. `mcp:launch:95dce637884dead5002101de8fd028960cb914338ecec91c9958b464b38b9dfa` — `DataCrunch #2 Top-1% Delusional Sprint` (`explore/top1-datacrunch2`, `afdb763`).
+- Watched DC2 threads (Tier 2 active directly on `95dce637...`):
+  1. `mcp:launch:95dce637884dead5002101de8fd028960cb914338ecec91c9958b464b38b9dfa` — `DataCrunch #2 Top-1% Delusional Sprint` (`explore/top1-datacrunch2`, switched directly to `antigravity` `gemini-pro-orchestrator-neon` + `opencode_api` `opencode-go/deepseek-v4.1-flash` `variant: "max"` delegates, resumed run 65). `Ultra3` Gemini & Opus 5.5 exhausted (`~4h50m` reset); watcher disabled; temp watcher delegate cancelled.
   2. `mcp:launch:1161d1b016256de767c79f274089b86a8732c6f2edf0e55da0f210a5d1d77415` — `DC2 4-Bot Cloud Ops` (`completed`, `88415d9`, `0ddb6ac`).
 - Live Colab (**FULL `6/6` VMs**, `0` leaks, all WMI-safe, survived T3 restart):
   - `horalixscripts11` (`1,914.25 CU`, `10.11 CU/hr`, `3/3`):
@@ -26,7 +26,7 @@ Monitor DataCrunch #2 on `Ultra3` every 5 minutes (`freshSession=true`). Use a 2
     - `dc2_w2b_cpu_x5_a` (`PID 23772`, `CPU_STANDARD 2v/12.67GiB`, `0.08/hr`): uploading Wave 2 `hermite_era_all45_exp,kernel_poly_rbf_v3_exp`.
     - `dc2_w2b_cpu_x5_b` (`PID 43124`, `CPU_STANDARD 2v/12.67GiB`, `0.08/hr`): uploading Wave 2 `lgbm_deep_vfeat_v5_exp`.
   - Done: `dc2_top1_gpu1` (`837.17 MB`, `$28.32/wk`), `dc2_top1_cpu2a` (`176.8 MB`, `0.04061` IC, `$8.31/wk`).
-- Last check: `2026-12-20 14:46 WIB — no quota hit; FULL 6/6 Colab VMs active (3/3 horalixscripts11 + 3/3 xscripts5); cpu2b rc=0 downloading ($25.28/wk).`
+- Last check: `2026-12-20 14:47 WIB — TIER 2 active: Ultra3 Gemini & Opus 5.5 exhausted; 95dce637 switched directly to antigravity (gemini-pro-orchestrator-neon) + opencode_api opencode-go/deepseek-v4.1-flash (variant=max) delegates (run 65); watcher disabled (enabled=false); temp watcher delegate cancelled so only 95dce637 edits explore/top1-datacrunch2; FULL 6/6 Colab VMs active & cpu2b rc=0 downloading.`
 
 ## Next steps (2-tier failover cascade)
 ### Tier 1 — On `Ultra3` Gemini 5hr quota/capacity hit (`Status: active` -> `Status: opus_active`)
