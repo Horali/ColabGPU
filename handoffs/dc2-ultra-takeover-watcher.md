@@ -1,6 +1,6 @@
 Status: opus_active
 Needs user: no
-Updated: 2026-12-20 14:35
+Updated: 2026-12-20 14:36
 Agent: T3 Code, Orchestrator (Neon Pro), DC2 Takeover Watcher
 Touches: CrunchDAO
 ScheduledTaskId: scheduled-task:d93bf547-670b-46bc-b0f8-363ebcf119a6
@@ -21,7 +21,7 @@ Monitor DataCrunch #2 on `Ultra3` every 5 minutes (`freshSession=true` for low t
   - `dc2_top1_gpu2` (`id=16`, `A100 40GB`): on `deepfm_ic_v5_exp` split 3/4 done (`res_gated` done `0.02026`).
   - `dc2_top1_cpu2b` (`PID 38172`): on `641-769` (`54.5m` elapsed).
 - `xscripts5`: `538.37 CU`, `0.00 CU/hr`, `0` active.
-- Last check: `2026-12-20 14:35 WIB — TIER 1 triggered (Ultra3 Gemini 5hr quota 0%, ~3h22m reset); 95dce637 switched to claude-opus-5-5 (thought_level=high) and resumed (run 61); failed on Gemini quota: dc2-merge-cloud-ops-speedups, dc2-breakthrough-dedup-fulltail-v7-exec (dc2-breakthrough-dedup-fulltail-v7 still running on Gemini, instructed to park); gpu2 deepfm split 3/4 done (res_gated 0.02026), cpu2b on 641-769 (54.5m). Watcher stays ENABLED for Tier 2.`
+- Last check: `2026-12-20 14:36 WIB — watcher scheduled-task:d93bf547-670b-46bc-b0f8-363ebcf119a6 disabled per user request after Tier 1 switched 95dce637 to claude-opus-5-5 (thought_level=high, run 61). Tier 2 auto-failover is paused unless re-enabled.`
 
 ## Next steps (2-tier failover cascade)
 ### Tier 1 — On `Ultra3` Gemini 5hr quota/capacity hit (`Status: active` -> `Status: opus_active`)
