@@ -240,6 +240,67 @@ print("ADOPT_JSON:" + json.dumps({{"adopted": True, "endpoint": chosen.endpoint,
     return _parse_marker_json(proc.stdout, "ADOPT_JSON:")
 
 
+def _adopt_unused_cpu(account: str, env_script: str, config_wsl: str, session: str, wanted_shape: str | None) -> dict[str, Any]:
+    want_expr = repr(wanted_shape.upper()) if wanted_shape else "None"
+    py = f"""
+import json, os, pathlib
+from colab_cli.common import SessionState, State, StateStore
+{_home_assert_expr(account)}
+cfg_dir = pathlib.Path({ACCOUNT_CFG[account]['cfg_dir']!r})
+used_endpoints = set()
+for p in cfg_dir.glob("*.json"):
+    if p.name in ("sessions.json", "settings.json", "watchdog_ro.json"):
+        continue
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    if isinstance(raw, dict):
+        for v in raw.values():
+            if isinstance(v, dict) and v.get("endpoint"):
+                used_endpoints.add(v["endpoint"])
+
+st = State()
+st.config_path = {config_wsl!r}
+assigns = st.client.list_assignments()
+want = {want_expr}
+cands = []
+for a in assigns:
+    acc = a.accelerator.value.upper()
+    shape = a.machine_shape.name
+    if a.endpoint in used_endpoints:
+        continue
+    if acc not in ("NONE", "CPU", ""):
+        continue
+    if want and shape != want:
+        continue
+    cands.append((0 if shape == "HIGH_RAM" else 1, a, acc, shape))
+if not cands:
+    print("ADOPT_JSON:" + json.dumps({{"adopted": False, "assignments_count": len(assigns)}}))
+    raise SystemExit(0)
+cands.sort(key=lambda x: x[0])
+_, chosen, acc, shape = cands[0]
+pi = chosen.runtime_proxy_info
+store = StateStore({config_wsl!r})
+store.add(SessionState(
+    name={session!r},
+    token=pi.token,
+    url=pi.url,
+    endpoint=chosen.endpoint,
+    token_expires_at=pi.expires_at(),
+    variant=chosen.variant.name,
+    accelerator=acc,
+    machine_shape=shape,
+))
+print("ADOPT_JSON:" + json.dumps({{"adopted": True, "endpoint": chosen.endpoint, "accelerator": acc, "machine_shape": shape}}))
+"""
+    bash = f"source {env_script}\n{WSL_COLAB_PYTHON} -u - <<'PY'\n{py}\nPY\n"
+    proc = _run_wsl_lf(bash, timeout_s=60.0)
+    if proc.returncode != 0:
+        raise ColabRunnerError(f"adopt cpu failed rc={proc.returncode}: {(proc.stdout + proc.stderr)[-500:]}")
+    return _parse_marker_json(proc.stdout, "ADOPT_JSON:")
+
+
 def _check_nvidia_smi(runner: ColabRunner, session: str) -> str:
     py = (
         "import subprocess; "
@@ -280,6 +341,37 @@ def _provision_session(
 
     for tier in tiers:
         t = tier.strip().upper()
+        if t.startswith("ADOPT_CPU") or t.startswith("ADOPT:CPU"):
+            wanted_shape = "HIGH_RAM" if "HIGH" in t else ("STANDARD" if "STD" in t else None)
+            log_fn(f"[tier] Trying {t} on {account}...")
+            try:
+                info = _adopt_unused_cpu(account, env_script, config_wsl, session, wanted_shape)
+            except Exception as exc:
+                log_fn(f"[tier warn] {t} error: {str(exc)[:240]}")
+                continue
+            if not info.get("adopted"):
+                log_fn(f"[tier] {t} found no unused matching CPU.")
+                continue
+            probe_code = (
+                "import os, pathlib\n"
+                "kb = int(next(l for l in pathlib.Path('/proc/meminfo').read_text().splitlines() "
+                "if l.startswith('MemTotal:')).split()[1])\n"
+                "print(f'cpus={os.cpu_count()} ram_gib={kb / (1024 * 1024):.2f}')\n"
+            )
+            spec_res = runner._exec_inline(session, probe_code, timeout_s=60.0, retries=1)
+            cpus, ram_gib = parse_cpu_specs(spec_res.stdout)
+            if ram_gib < 10.0 or cpus < 2:
+                log_fn(f"[tier warn] {t} insufficient: cpus={cpus} ram_gib={ram_gib:.2f}; stopping {session}.")
+                try:
+                    runner.stop_session(session)
+                except Exception:
+                    pass
+                continue
+            tier_label = "CPU_HIGHRAM" if ram_gib >= 32.0 else "CPU_STANDARD"
+            hw = f"{tier_label} cpus={cpus} ram_gib={ram_gib:.2f}"
+            log_fn(f"[tier ok] Adopted {hw} endpoint={info['endpoint']}")
+            return tier_label, hw
+
         if t.startswith("ADOPT"):
             wanted = None
             if ":" in t:
@@ -379,6 +471,41 @@ def _provision_session(
             hw = f"CPU_HIGHRAM cpus={cpus} ram_gib={ram_gib:.2f}"
             log_fn(f"[tier ok] Provisioned {hw}")
             return "CPU_HIGHRAM", hw
+
+        if t == "CPU_STANDARD":
+            log_fn(f"[tier] Trying colab new (CPU_STANDARD) on {account} (active={n_active}/3)...")
+            try:
+                runner._invoke(
+                    [*pub_prefix, "new", "-s", session],
+                    use_worker_config=True,
+                    timeout_s=180.0,
+                    check=True,
+                )
+            except Exception as exc:
+                log_fn(f"[tier warn] colab new (CPU_STANDARD) failed: {str(exc)[:280]}")
+                try:
+                    runner.stop_session(session)
+                except Exception:
+                    pass
+                continue
+            probe_code = (
+                "import os, pathlib\n"
+                "kb = int(next(l for l in pathlib.Path('/proc/meminfo').read_text().splitlines() "
+                "if l.startswith('MemTotal:')).split()[1])\n"
+                "print(f'cpus={os.cpu_count()} ram_gib={kb / (1024 * 1024):.2f}')\n"
+            )
+            spec_res = runner._exec_inline(session, probe_code, timeout_s=60.0, retries=1)
+            cpus, ram_gib = parse_cpu_specs(spec_res.stdout)
+            if ram_gib < 10.0 or cpus < 2:
+                log_fn(f"[tier warn] CPU_STANDARD insufficient: cpus={cpus} ram_gib={ram_gib:.2f}; stopping {session}.")
+                try:
+                    runner.stop_session(session)
+                except Exception:
+                    pass
+                continue
+            hw = f"CPU_STANDARD cpus={cpus} ram_gib={ram_gib:.2f}"
+            log_fn(f"[tier ok] Provisioned {hw}")
+            return "CPU_STANDARD", hw
 
         raise ValueError(f"Unknown tier: {t!r}")
 
@@ -711,7 +838,7 @@ def main() -> int:
             args.account, env_script, config_wsl, runner, args.session, tiers, _log, public_api=bool(args.public_api)
         )
         provisioned = True
-        is_gpu = tier_used != "CPU_HIGHRAM"
+        is_gpu = tier_used not in ("CPU_HIGHRAM", "CPU_STANDARD")
         t0 = time.monotonic()
 
         runner.install_headless_drive_shim(args.session, drive_root_rel=None)
