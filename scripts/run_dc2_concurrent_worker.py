@@ -48,6 +48,10 @@ ACCOUNT_CFG: dict[str, dict[str, str]] = {
         "env_script": "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env_xscripts5.sh",
         "cfg_dir": "/home/horali/.colab_accounts/xscripts5/.config/colab-cli",
     },
+    "anwar": {
+        "env_script": "/mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env_anwar.sh",
+        "cfg_dir": "/home/horali/.colab_accounts/anwar/.config/colab-cli",
+    },
 }
 
 FORBIDDEN_CONFIG_NAMES = frozenset(
@@ -86,7 +90,9 @@ def _assert_account_config(account: str, config_name: str) -> tuple[str, str]:
 def _home_assert_expr(account: str) -> str:
     if account == "xscripts5":
         return "assert os.environ.get('HOME', '').endswith('xscripts5'), os.environ.get('HOME')"
-    return "assert not os.environ.get('HOME', '').endswith('xscripts5'), os.environ.get('HOME')"
+    if account == "anwar":
+        return "assert os.environ.get('HOME', '').endswith('anwar'), os.environ.get('HOME')"
+    return "assert not os.environ.get('HOME', '').endswith('xscripts5') and not os.environ.get('HOME', '').endswith('anwar'), os.environ.get('HOME')"
 
 
 def _run_wsl_lf(bash_script: str, *, timeout_s: float = 120.0) -> subprocess.CompletedProcess[str]:
@@ -580,6 +586,350 @@ def _download_file_with_retries(
     raise ColabRunnerError(f"Failed downloading {remote_path} after {DOWNLOAD_RETRIES} attempts: {last_err}")
 
 
+def _read_worker1_proxy_in_memory() -> tuple[str, str]:
+    """Read g4_factory_w1 proxy URL + token read-only in memory from worker_1.json."""
+    wsl_cmd = (
+        "source /mnt/c/Users/child/PROJECTS/ColabGPU/wsl/colab_env.sh\n"
+        f"{WSL_COLAB_PYTHON} -u - <<'PY'\n"
+        "import json, pathlib\n"
+        "cfg = json.loads(pathlib.Path('/home/horali/.config/colab-cli/worker_1.json').read_text())\n"
+        "sess = cfg['g4_factory_w1']\n"
+        "u = (sess.get('url') or sess.get('proxy_url') or '').rstrip('/')\n"
+        "t = sess.get('token') or sess.get('proxy_token') or ''\n"
+        "print(json.dumps({'url': u, 'token': t}))\n"
+        "PY\n"
+    )
+    proc = _run_wsl_lf(wsl_cmd, timeout_s=30.0)
+    if proc.returncode != 0:
+        raise ColabRunnerError("Could not read worker_1.json proxy info.")
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    if not data.get("url") or not data.get("token"):
+        raise ColabRunnerError("worker_1.json missing proxy url/token.")
+    return str(data["url"]), str(data["token"])
+
+
+def _seed_bundle_from_worker1(
+    runner: ColabRunner,
+    session: str,
+    bundle_path: Path,
+    remote_bundle_dir: str,
+    remote_work_dir: str,
+    log_fn,
+) -> bool:
+    """Upload <1MB code overlay and pull 1.90GB data/* VM-to-VM from worker_1 over GCP HTTPS."""
+    import hashlib
+    import tempfile
+
+    try:
+        src_url, src_tok = _read_worker1_proxy_in_memory()
+    except Exception as exc:
+        log_fn(f"[seed warn] worker_1 proxy unavailable ({type(exc).__name__}); falling back to upload.")
+        return False
+
+    with tempfile.TemporaryDirectory(prefix="dc2_overlay_") as tmpdir:
+        overlay_zip = Path(tmpdir) / "overlay.zip"
+        with zipfile.ZipFile(bundle_path, "r") as zin:
+            manifest = json.loads(zin.read("bundle_manifest.json"))
+            data_items = {k: v for k, v in manifest.items() if k.startswith("data/")}
+            code_items = {k: v for k, v in manifest.items() if not k.startswith("data/")}
+            with zipfile.ZipFile(overlay_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                zout.writestr("bundle_manifest.json", zin.read("bundle_manifest.json"))
+                for rel in sorted(code_items):
+                    zout.writestr(rel, zin.read(rel))
+
+        log_fn(
+            f"[seed] Uploading code overlay ({overlay_zip.stat().st_size:,} bytes, {len(code_items)} files) "
+            f"and pulling {len(data_items)} data files from g4_factory_w1 over GCP..."
+        )
+        remote_overlay = f"{remote_bundle_dir}/overlay.zip"
+        remote_overlay_wsl = win_to_wsl_path(str(overlay_zip))
+        runner._invoke(["exec", "-s", session, "-f", "/dev/null"], use_worker_config=True, timeout_s=10.0, check=False) if False else None
+        runner._exec_inline(
+            session,
+            f"import pathlib; pathlib.Path({remote_bundle_dir!r}).mkdir(parents=True, exist_ok=True); print('DIR_OK')",
+            timeout_s=30.0,
+            retries=2,
+        )
+        up_ok = False
+        for att in range(1, 5):
+            try:
+                runner._invoke(
+                    ["upload", "-s", session, remote_overlay_wsl, remote_overlay],
+                    use_worker_config=True,
+                    timeout_s=90.0,
+                    check=True,
+                )
+                up_ok = True
+                break
+            except Exception as exc:
+                log_fn(f"[seed warn] overlay upload attempt {att}/4 failed: {str(exc)[:120]}")
+                time.sleep(3.0 * att)
+        if not up_ok:
+            return False
+
+        # Base64-encode transient credentials so they are never echoed in logs or saved to disk.
+        cred_b64 = base64.b64encode(json.dumps({"url": src_url, "token": src_tok}).encode("utf-8")).decode("ascii")
+        pull_py = f"""
+import base64, hashlib, json, pathlib, shutil, time, urllib.request, zipfile
+
+cred = json.loads(base64.b64decode({cred_b64!r}).decode("utf-8"))
+base_url = cred["url"].rstrip("/")
+tok = cred["token"]
+del cred
+
+work_dir = pathlib.Path({remote_work_dir!r})
+overlay_zip = pathlib.Path({remote_overlay!r})
+if work_dir.exists():
+    shutil.rmtree(work_dir)
+work_dir.mkdir(parents=True, exist_ok=True)
+
+with zipfile.ZipFile(overlay_zip, "r") as zf:
+    manifest = json.loads(zf.read("bundle_manifest.json"))
+    for rel, digest in manifest.items():
+        if rel.startswith("data/"):
+            continue
+        target = (work_dir / rel).resolve()
+        if not target.is_relative_to(work_dir.resolve()):
+            raise ValueError(f"Unsafe path: {{rel}}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(rel) as src, target.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        with target.open("rb") as chk:
+            actual = hashlib.file_digest(chk, "sha256").hexdigest()
+        if actual != digest:
+            raise ValueError(f"Code SHA-256 mismatch: {{rel}}")
+    (work_dir / "bundle_manifest.json").write_bytes(zf.read("bundle_manifest.json"))
+
+t0 = time.monotonic()
+total_bytes = 0
+for rel, digest in sorted(manifest.items()):
+    if not rel.startswith("data/"):
+        continue
+    target = (work_dir / rel).resolve()
+    if not target.is_relative_to(work_dir.resolve()):
+        raise ValueError(f"Unsafe path: {{rel}}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    url = base_url + "/files/content/dc2_gpu2/" + rel
+    ok = False
+    last_err = None
+    for att in range(1, 4):
+        try:
+            req = urllib.request.Request(url, headers={{"X-Colab-Runtime-Proxy-Token": tok}})
+            h = hashlib.sha256()
+            nbytes = 0
+            with urllib.request.urlopen(req, timeout=180) as resp, target.open("wb") as dst:
+                while True:
+                    buf = resp.read(4 * 1024 * 1024)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    h.update(buf)
+                    nbytes += len(buf)
+            actual = h.hexdigest()
+            if actual != digest:
+                raise ValueError(f"SHA mismatch {{rel}}")
+            total_bytes += nbytes
+            print(f"SEED_FILE_OK {{rel}} {{nbytes}}", flush=True)
+            ok = True
+            break
+        except Exception as e:
+            last_err = type(e).__name__
+            time.sleep(2.0 * att)
+    if not ok:
+        raise RuntimeError(f"SEED_FAIL {{rel}} err={{last_err}}")
+
+(work_dir / ".seeded_ok").write_text("ok", encoding="utf-8")
+elapsed = max(0.01, time.monotonic() - t0)
+print(f"SEED_ALL_OK bytes={{total_bytes}} elapsed_s={{elapsed:.1f}} mbps={{total_bytes/1e6/elapsed:.1f}}", flush=True)
+"""
+        try:
+            res = runner._exec_inline(session, pull_py, timeout_s=420.0, retries=0)
+        except Exception as exc:
+            log_fn(f"[seed warn] GCP pull error ({type(exc).__name__}); falling back to serialized upload.")
+            return False
+        for line in (res.stdout or "").splitlines():
+            if line.startswith(("SEED_FILE_OK", "SEED_ALL_OK")):
+                log_fn(f"[seed] {line}")
+        if "SEED_ALL_OK" in (res.stdout or ""):
+            return True
+        log_fn("[seed warn] Missing SEED_ALL_OK sentinel; falling back to serialized upload.")
+        return False
+
+
+UPLOAD_LOCK_PATH = DEFAULT_LOGS_DIR / ".upload_slot.lock"
+RESUMABLE_CHUNK_BYTES = 16 * 1024 * 1024
+RESUMABLE_CHUNK_RETRIES = 12
+
+
+def _pid_alive_win(pid: int) -> bool:
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'ALIVE' }}"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return "ALIVE" in r.stdout
+    except Exception:
+        return True
+
+
+def _acquire_upload_lock(name: str, log_fn) -> None:
+    import os
+
+    UPLOAD_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    waited = False
+    while True:
+        try:
+            fd = os.open(str(UPLOAD_LOCK_PATH), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(f"{os.getpid()} {name} {int(time.time())}\n")
+            if waited:
+                log_fn("[upload lock] Acquired serialized ISP upload slot.")
+            return
+        except FileExistsError:
+            try:
+                raw = UPLOAD_LOCK_PATH.read_text(encoding="utf-8", errors="replace").strip().split()
+                if raw and raw[0].isdigit() and not _pid_alive_win(int(raw[0])):
+                    UPLOAD_LOCK_PATH.unlink(missing_ok=True)
+                    continue
+            except Exception:
+                pass
+            if not waited:
+                log_fn("[upload lock] Waiting for serialized ISP upload slot...")
+                waited = True
+            time.sleep(5.0)
+
+
+def _release_upload_lock() -> None:
+    import os
+
+    try:
+        raw = UPLOAD_LOCK_PATH.read_text(encoding="utf-8", errors="replace").strip().split()
+        if raw and raw[0] == str(os.getpid()):
+            UPLOAD_LOCK_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _resumable_serialized_upload(
+    runner: ColabRunner,
+    session: str,
+    bundle_path: Path,
+    remote_bundle_dir: str,
+    log_fn,
+    job_name: str,
+) -> None:
+    import hashlib
+
+    _acquire_upload_lock(job_name, log_fn)
+    chunk_dir = DEFAULT_LOGS_DIR / f"rchunks_{re.sub(r'[^a-zA-Z0-9_]', '_', job_name)}"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    remote_zip = f"{remote_bundle_dir}/{bundle_path.name}"
+    try:
+        runner._exec_inline(
+            session,
+            f"import pathlib; pathlib.Path({remote_bundle_dir!r}).mkdir(parents=True, exist_ok=True); print('DIR_OK')",
+            timeout_s=30.0,
+            retries=2,
+        )
+        # Compute local SHA-256 and split into deterministic 16 MiB parts.
+        parts: list[tuple[str, Path, int]] = []
+        h_all = hashlib.sha256()
+        with bundle_path.open("rb") as src:
+            idx = 0
+            while True:
+                buf = src.read(RESUMABLE_CHUNK_BYTES)
+                if not buf:
+                    break
+                h_all.update(buf)
+                pname = f".{bundle_path.name}.part{idx:04d}"
+                ppath = chunk_dir / pname
+                if not ppath.is_file() or ppath.stat().st_size != len(buf):
+                    ppath.write_bytes(buf)
+                parts.append((pname, ppath, len(buf)))
+                idx += 1
+        expected_sha = h_all.hexdigest()
+
+        # Query existing remote chunk sizes so retries resume without re-uploading finished parts.
+        chk_res = runner._exec_inline(
+            session,
+            f"import json, pathlib; d=pathlib.Path({remote_bundle_dir!r}); "
+            "print('PARTS:' + json.dumps({p.name: p.stat().st_size for p in d.glob('*.part*') if p.is_file()}))",
+            timeout_s=45.0,
+            retries=2,
+        )
+        existing: dict[str, int] = {}
+        for line in reversed((chk_res.stdout or "").splitlines()):
+            if line.startswith("PARTS:"):
+                existing = json.loads(line[6:])
+                break
+
+        skipped = 0
+        for i, (pname, ppath, psz) in enumerate(parts, 1):
+            if existing.get(pname) == psz:
+                skipped += 1
+                continue
+            local_wsl = win_to_wsl_path(str(ppath))
+            remote_part = f"{remote_bundle_dir}/{pname}"
+            last_err: Exception | None = None
+            for att in range(1, RESUMABLE_CHUNK_RETRIES + 1):
+                try:
+                    runner._invoke(
+                        ["upload", "-s", session, local_wsl, remote_part],
+                        use_worker_config=True,
+                        timeout_s=150.0,
+                        check=True,
+                    )
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    wait_s = min(30.0, 3.0 * (1.5 ** (att - 1)))
+                    if att == 1 or att % 3 == 0:
+                        log_fn(f"[upload retry {att}/{RESUMABLE_CHUNK_RETRIES}] {pname} ({i}/{len(parts)}): {str(exc)[:110]} (sleep {wait_s:.0f}s)")
+                    time.sleep(wait_s)
+            if last_err is not None:
+                raise ColabRunnerError(f"Chunk {pname} failed after {RESUMABLE_CHUNK_RETRIES} retries: {last_err}")
+            if i % 20 == 0 or i == len(parts):
+                log_fn(f"[upload progress] {i}/{len(parts)} chunks uploaded (skipped {skipped})")
+
+        # Reassemble and verify SHA-256 on remote VM.
+        part_names = [p[0] for p in parts]
+        asm_py = f"""
+import hashlib, pathlib
+d = pathlib.Path({remote_bundle_dir!r})
+dst = pathlib.Path({remote_zip!r})
+tmp = dst.with_suffix(".zip.tmp")
+h = hashlib.sha256()
+with tmp.open("wb") as out:
+    for nm in {part_names!r}:
+        p = d / nm
+        with p.open("rb") as src:
+            while True:
+                buf = src.read(4 * 1024 * 1024)
+                if not buf:
+                    break
+                out.write(buf)
+                h.update(buf)
+actual = h.hexdigest()
+if actual != {expected_sha!r}:
+    tmp.unlink(missing_ok=True)
+    raise ValueError(f"Bundle SHA mismatch: {{actual}} != {expected_sha!r}")
+tmp.replace(dst)
+for nm in {part_names!r}:
+    (d / nm).unlink(missing_ok=True)
+print("ASSEMBLE_OK", dst.stat().st_size)
+"""
+        asm_res = runner._exec_inline(session, asm_py, timeout_s=300.0, retries=1)
+        if "ASSEMBLE_OK" not in (asm_res.stdout or ""):
+            raise ColabRunnerError(f"Remote bundle reassembly failed: {(asm_res.stdout + asm_res.stderr)[-300:]}")
+        log_fn(f"[upload ok] Assembled and SHA-256 verified {bundle_path.name} ({len(parts)} parts, skipped {skipped})")
+    finally:
+        _release_upload_lock()
+        import shutil
+
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+
+
 def _build_setup_and_launch_code(
     remote_bundle_zip: str,
     remote_work_dir: str,
@@ -595,6 +945,7 @@ def _build_setup_and_launch_code(
     extra = (extra_args or "").strip()
     extra_line = f"  {extra} \\\n" if extra else ""
     is_wave3 = "train_g4_wave3" in train_script_name
+    need_catboost = (not is_wave3) and ("catboost" in (families or "").lower())
     return f"""
 import gc, hashlib, importlib.metadata, importlib.util, json, os, shutil, subprocess, sys, zipfile
 from pathlib import Path
@@ -610,31 +961,34 @@ if pid_path.is_file():
         print(f"LAUNCHED pid={{raw_pid}} (reattached)", flush=True)
         raise SystemExit(0)
 
-if not bundle_zip.is_file():
-    raise FileNotFoundError(f"Missing bundle zip: {{bundle_zip}}")
+if (work_dir / ".seeded_ok").is_file() and (work_dir / "bundle_manifest.json").is_file():
+    print(f"[bundle] Using pre-seeded verified workspace at {{work_dir}}", flush=True)
+else:
+    if not bundle_zip.is_file():
+        raise FileNotFoundError(f"Missing bundle zip: {{bundle_zip}}")
 
-if work_dir.exists():
-    shutil.rmtree(work_dir)
-work_dir.mkdir(parents=True, exist_ok=True)
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
 
-with zipfile.ZipFile(bundle_zip, "r") as zf:
-    names = zf.namelist()
-    if "bundle_manifest.json" not in names:
-        raise ValueError("Missing bundle_manifest.json in archive.")
-    manifest = json.loads(zf.read("bundle_manifest.json"))
-    expected = set(manifest) | {{"bundle_manifest.json"}}
-    if set(names) != expected:
-        raise ValueError(f"Manifest mismatch extra={{set(names)-expected}} missing={{expected-set(names)}}")
-    for rel_name, digest in manifest.items():
-        target = (work_dir / rel_name).resolve()
-        if not target.is_relative_to(work_dir.resolve()):
-            raise ValueError(f"Unsafe path in bundle: {{rel_name}}")
-        with zf.open(rel_name) as src:
-            actual = hashlib.file_digest(src, "sha256").hexdigest()
-        if actual != digest:
-            raise ValueError(f"SHA-256 mismatch for {{rel_name}}: {{actual}} != {{digest}}")
-    zf.extractall(work_dir)
-print(f"[bundle] Verified and extracted {{len(manifest)}} files to {{work_dir}}", flush=True)
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        names = zf.namelist()
+        if "bundle_manifest.json" not in names:
+            raise ValueError("Missing bundle_manifest.json in archive.")
+        manifest = json.loads(zf.read("bundle_manifest.json"))
+        expected = set(manifest) | {{"bundle_manifest.json"}}
+        if set(names) != expected:
+            raise ValueError(f"Manifest mismatch extra={{set(names)-expected}} missing={{expected-set(names)}}")
+        for rel_name, digest in manifest.items():
+            target = (work_dir / rel_name).resolve()
+            if not target.is_relative_to(work_dir.resolve()):
+                raise ValueError(f"Unsafe path in bundle: {{rel_name}}")
+            with zf.open(rel_name) as src:
+                actual = hashlib.file_digest(src, "sha256").hexdigest()
+            if actual != digest:
+                raise ValueError(f"SHA-256 mismatch for {{rel_name}}: {{actual}} != {{digest}}")
+        zf.extractall(work_dir)
+    print(f"[bundle] Verified and extracted {{len(manifest)}} files to {{work_dir}}", flush=True)
 
 to_install = []
 if {is_gpu!r} and not {is_wave3!r}:
@@ -656,7 +1010,7 @@ checks = [
     ("numpy", "numpy"),
     ("pandas", "pandas"),
 ]
-if not {is_wave3!r}:
+if {need_catboost!r}:
     checks.insert(0, ("catboost", "catboost"))
 for mod_name, pip_name in checks:
     if importlib.util.find_spec(mod_name) is None:
@@ -784,7 +1138,7 @@ print("POLL_JSON:" + json.dumps({{
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True)
-    parser.add_argument("--account", choices=("main", "xscripts5"), required=True)
+    parser.add_argument("--account", choices=("main", "xscripts5", "anwar"), required=True)
     parser.add_argument("--config-name", required=True)
     parser.add_argument("--session", required=True)
     parser.add_argument("--tiers", default="L4,T4,CPU_HIGHRAM")
@@ -797,6 +1151,7 @@ def main() -> int:
     parser.add_argument("--extra-args", default="")
     parser.add_argument("--max-hours", type=float, default=MAX_HOURS)
     parser.add_argument("--public-api", action="store_true")
+    parser.add_argument("--seed-from-worker1", action="store_true")
     args = parser.parse_args()
 
     env_script, config_wsl = _assert_account_config(args.account, args.config_name)
@@ -819,8 +1174,9 @@ def main() -> int:
     remote_work_dir = f"/content/{safe_tag}"
     remote_out_dir = f"/content/{safe_tag}_out"
 
+    worker_id_map = {"main": 97, "xscripts5": 96, "anwar": 95}
     runner = ColabRunner(
-        worker_id=97 if args.account == "main" else 96,
+        worker_id=worker_id_map[args.account],
         command_runner=make_wsl_runner(env_script),
         logs_dir=DEFAULT_LOGS_DIR,
         config_path_override=config_wsl,
@@ -839,6 +1195,11 @@ def main() -> int:
         )
         provisioned = True
         is_gpu = tier_used not in ("CPU_HIGHRAM", "CPU_STANDARD")
+        eff_threads = int(args.threads)
+        if not is_gpu:
+            m_cpu = re.search(r"cpus=(\d+)", hw_desc)
+            if m_cpu:
+                eff_threads = max(1, min(eff_threads, int(m_cpu.group(1))))
         t0 = time.monotonic()
 
         runner.install_headless_drive_shim(args.session, drive_root_rel=None)
@@ -847,21 +1208,24 @@ def main() -> int:
         expected_sz = bundle_path.stat().st_size
         chk = runner._exec_inline(
             args.session,
-            f"import pathlib; p=pathlib.Path({remote_bundle_zip!r}); print('SIZE', p.stat().st_size if p.is_file() else -1)",
+            f"import pathlib; w=pathlib.Path({remote_work_dir!r})/'.seeded_ok'; p=pathlib.Path({remote_bundle_zip!r}); "
+            "print('SEEDED' if w.is_file() else ('SIZE ' + str(p.stat().st_size if p.is_file() else -1)))",
             timeout_s=45.0,
             retries=1,
         )
-        if f"SIZE {expected_sz}" in chk.stdout:
+        if "SEEDED" in chk.stdout:
+            _log("[seed] Workspace already seeded and verified on VM; skipping upload.")
+        elif f"SIZE {expected_sz}" in chk.stdout:
             _log(f"[upload] Bundle already on VM ({expected_sz:,} bytes); skipping upload.")
         else:
-            _log(f"[upload] Uploading {bundle_path.name} ({expected_sz:,} bytes) -> {remote_bundle_dir}...")
-            runner.upload_inputs(
-                args.session,
-                [str(bundle_path)],
-                remote_dir=remote_bundle_dir,
-                drive_root_rel=None,
-            )
-            _log("[upload] Bundle upload complete.")
+            seeded = False
+            if args.seed_from_worker1:
+                seeded = _seed_bundle_from_worker1(
+                    runner, args.session, bundle_path, remote_bundle_dir, remote_work_dir, _log
+                )
+            if not seeded:
+                _log(f"[upload] Starting serialized resumable upload {bundle_path.name} ({expected_sz:,} bytes) -> {remote_bundle_dir}...")
+                _resumable_serialized_upload(runner, args.session, bundle_path, remote_bundle_dir, _log, args.name)
 
         setup_res = runner._exec_inline(
             args.session,
@@ -871,7 +1235,7 @@ def main() -> int:
                 remote_out_dir=remote_out_dir,
                 train_script=args.train_script,
                 families=args.families,
-                threads=args.threads,
+                threads=eff_threads,
                 extra_args=args.extra_args,
                 is_gpu=is_gpu,
                 train_script_name=args.train_script,
