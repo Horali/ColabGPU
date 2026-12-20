@@ -1,6 +1,6 @@
-Status: active
+Status: opus_active
 Needs user: no
-Updated: 2026-12-20 14:28
+Updated: 2026-12-20 14:35
 Agent: T3 Code, Orchestrator (Neon Pro), DC2 Takeover Watcher
 Touches: CrunchDAO
 ScheduledTaskId: scheduled-task:d93bf547-670b-46bc-b0f8-363ebcf119a6
@@ -10,18 +10,18 @@ Monitor DataCrunch #2 on `Ultra3` every 5 minutes (`freshSession=true` for low t
 - **Tier 1 (`active` -> `opus_active`):** When `Ultra3` Gemini hits 5hr quota/capacity, switch `95dce637...` to `Ultra3` Claude Opus 5.5 High (`claude-opus-5-5`, `thought_level: "high"`) and keep this watcher enabled.
 - **Tier 2 (`opus_active` -> `takeover_in_progress`):** Only if `Ultra3` Claude Opus 5.5 also hits quota/capacity, pause this watcher and take over as a single coordinator delegating to `opencode_api` (`opencode-go/deepseek-v4.1-flash`, `variant: "max"`).
 
-## Current state (2026-12-20 14:28 WIB)
+## Current state (2026-12-20 14:35 WIB)
 - All 3 `MetaculusBot` `Ultra3` threads paused (`603b9847`, `b066946f`, `152a9b0c`) to protect `Ultra3` quota; `MetaculusBot` `Astra` (`7379bfa5`) untouched (`completed`).
-- Watched DC2 threads (no quota hit yet):
-  1. `mcp:launch:95dce637884dead5002101de8fd028960cb914338ecec91c9958b464b38b9dfa` — `DataCrunch #2 Top-1% Delusional Sprint` (`explore/top1-datacrunch2`, `C:\Users\child\.t3\worktrees\CrunchDAO\explore-top1-datacrunch-2aaf51d81067cff3`). Pushed `2c723e1`, `daf70f4`, `d276f1e`, `50954f6`, `fe21e07`. `neural-v6-direct-detach` completed (`07:27Z`); 3 subagents running (`merge-cloud-ops-speedups`, 2 Breakthrough V7).
+- Watched DC2 threads (Tier 1 active on `Ultra3` Claude Opus 5.5 High):
+  1. `mcp:launch:95dce637884dead5002101de8fd028960cb914338ecec91c9958b464b38b9dfa` — `DataCrunch #2 Top-1% Delusional Sprint` (`explore/top1-datacrunch2`, `C:\Users\child\.t3\worktrees\CrunchDAO\explore-top1-datacrunch-2aaf51d81067cff3`). Tier 1 switched to `claude-opus-5-5` (`thought_level: "high"`) and resumed (run 61) after `Ultra3` Gemini 5hr quota hit `0%` (`~3h22m` reset); pushed `111f709` + `afdb763` (Wave 3 dispatched); `dc2-merge-cloud-ops-speedups` and `dc2-breakthrough-dedup-fulltail-v7-exec` failed on Gemini quota.
   2. `mcp:launch:1161d1b016256de767c79f274089b86a8732c6f2edf0e55da0f210a5d1d77415` — `DC2 4-Bot Cloud Ops & Deploy Readiness Audit` (`explore/dc2-4bot-cloud-ops`, `C:\Users\child\.t3\worktrees\CrunchDAO\explore-dc2-4bot-cloud--07b4daa88e9ccc35`). Completed (`88415d9`, `0ddb6ac`, `docs/dc2-4bot-deploy-readiness.md`); `4/4` whitelist, `torch=False`, `0.0` drift, `0.075-0.232s`, dual Spearman `0.7321`; `3/4` slots free, `14:37:40` compute left, `10/10` pushes left.
 - Live Colab (`horalixscripts11`, `1,919.23 CU`, `10.11 CU/hr`):
   - `dc2_top1_gpu1` (`id=15`): DONE (`09:18 WIB`, `top1_outputs.zip` `837.17 MB`, `$28.32/wk`, `18.56%` Top-1%).
-  - `dc2_top1_cpu2a` (`PID 13692`): DONE & downloaded (`176.8 MB`, stopped).
-  - `dc2_top1_gpu2` (`id=16`, `A100 40GB`): on `deepfm` `split 1/4` (`tabm_direct` `0.03863`, `tabm_hurdle` `0.03673`, `set_transformer` `0.02399`, `res_gated` `0.02026`).
-  - `dc2_top1_cpu2b` (`PID 38172`): on `641-769` (`49.9m`).
+  - `dc2_top1_cpu2a` (`PID 13692`): DONE & downloaded (`0.04061` 637m OOF IC, stopped).
+  - `dc2_top1_gpu2` (`id=16`, `A100 40GB`): on `deepfm_ic_v5_exp` split 3/4 done (`res_gated` done `0.02026`).
+  - `dc2_top1_cpu2b` (`PID 38172`): on `641-769` (`54.5m` elapsed).
 - `xscripts5`: `538.37 CU`, `0.00 CU/hr`, `0` active.
-- Last check: `2026-12-20 14:28 WIB — no quota hit; Sprint running (run 58 active, neural-v6-direct-detach done, 3 subagents running), Cloud Ops completed (88415d9, 0ddb6ac); cpu2a DONE & downloaded (176.8MB, stopped), gpu2 on deepfm split 1/4 (res_gated done 0.02026), cpu2b on 641-769 (49.9m).`
+- Last check: `2026-12-20 14:35 WIB — TIER 1 triggered (Ultra3 Gemini 5hr quota 0%, ~3h22m reset); 95dce637 switched to claude-opus-5-5 (thought_level=high) and resumed (run 61); failed on Gemini quota: dc2-merge-cloud-ops-speedups, dc2-breakthrough-dedup-fulltail-v7-exec (dc2-breakthrough-dedup-fulltail-v7 still running on Gemini, instructed to park); gpu2 deepfm split 3/4 done (res_gated 0.02026), cpu2b on 641-769 (54.5m). Watcher stays ENABLED for Tier 2.`
 
 ## Next steps (2-tier failover cascade)
 ### Tier 1 — On `Ultra3` Gemini 5hr quota/capacity hit (`Status: active` -> `Status: opus_active`)
