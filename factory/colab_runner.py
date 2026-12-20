@@ -242,6 +242,83 @@ def estimate_cu_burn(gpu_tier: str, elapsed_seconds: float) -> float:
     return max(0.0, (elapsed_seconds / 3600.0) * rate)
 
 
+def make_wsl_runner(env_script: str = WSL_ENV_SCRIPT) -> CommandRunner:
+    """Create a WSL2 command runner sourcing ``env_script`` before each ``colab`` call."""
+
+    def _run_wsl(
+        args: Sequence[str],
+        *,
+        timeout_s: float | None = None,
+        log_file: Path | None = None,
+    ) -> CommandResult:
+        """Execute a ``colab ...`` command inside WSL2 ``Ubuntu`` with PlaintextKeyring env."""
+        quoted = " ".join(shlex.quote(a) for a in args)
+        bash_cmd = f"source {shlex.quote(env_script)} && {quoted}"
+        full_cmd = ["wsl.exe", "-d", WSL_DISTRO, "--", "bash", "-c", bash_cmd]
+
+        if log_file is None:
+            no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            try:
+                proc = subprocess.run(
+                    full_cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=no_window,
+                )
+                return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
+            except subprocess.TimeoutExpired as exc:
+                out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+                err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+                raise ColabRunnerError(f"Command timed out after {timeout_s}s: {quoted}\n{out}\n{err}") from exc
+
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        stdout_chunks: list[str] = []
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            full_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=no_window,
+        )
+        deadline = (time.monotonic() + timeout_s) if timeout_s else None
+        try:
+            assert proc.stdout is not None
+            with log_file.open("a", encoding="utf-8", errors="replace") as lf:
+                while True:
+                    if deadline is not None and time.monotonic() > deadline:
+                        proc.kill()
+                        raise ColabRunnerError(f"Job exceeded max wall-clock timeout ({timeout_s:.0f}s)")
+                    line = proc.stdout.readline()
+                    if line:
+                        stdout_chunks.append(line)
+                        lf.write(line)
+                        lf.flush()
+                    elif proc.poll() is not None:
+                        break
+                    else:
+                        time.sleep(0.1)
+                rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        return CommandResult(rc, "".join(stdout_chunks), "")
+
+    return _run_wsl
+
+
+_DEFAULT_WSL_RUNNER_IMPL: CommandRunner = make_wsl_runner(WSL_ENV_SCRIPT)
+
+
 def default_wsl_runner(
     args: Sequence[str],
     *,
@@ -249,66 +326,7 @@ def default_wsl_runner(
     log_file: Path | None = None,
 ) -> CommandResult:
     """Execute a ``colab ...`` command inside WSL2 ``Ubuntu`` with PlaintextKeyring env."""
-    quoted = " ".join(shlex.quote(a) for a in args)
-    bash_cmd = f"source {shlex.quote(WSL_ENV_SCRIPT)} && {quoted}"
-    full_cmd = ["wsl.exe", "-d", WSL_DISTRO, "--", "bash", "-c", bash_cmd]
-
-    if log_file is None:
-        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        try:
-            proc = subprocess.run(
-                full_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                stdin=subprocess.DEVNULL,
-                creationflags=no_window,
-            )
-            return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
-        except subprocess.TimeoutExpired as exc:
-            out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-            raise ColabRunnerError(f"Command timed out after {timeout_s}s: {quoted}\n{out}\n{err}") from exc
-
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    stdout_chunks: list[str] = []
-    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.Popen(
-        full_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        creationflags=no_window,
-    )
-    deadline = (time.monotonic() + timeout_s) if timeout_s else None
-    try:
-        assert proc.stdout is not None
-        with log_file.open("a", encoding="utf-8", errors="replace") as lf:
-            while True:
-                if deadline is not None and time.monotonic() > deadline:
-                    proc.kill()
-                    raise ColabRunnerError(f"Job exceeded max wall-clock timeout ({timeout_s:.0f}s)")
-                line = proc.stdout.readline()
-                if line:
-                    stdout_chunks.append(line)
-                    lf.write(line)
-                    lf.flush()
-                elif proc.poll() is not None:
-                    break
-                else:
-                    time.sleep(0.1)
-            rc = proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-    return CommandResult(rc, "".join(stdout_chunks), "")
+    return _DEFAULT_WSL_RUNNER_IMPL(args, timeout_s=timeout_s, log_file=log_file)
 
 
 class ColabRunner:
@@ -411,9 +429,9 @@ class ColabRunner:
             session,
             "--min-vram-gb",
             str(float(min_vram_gb)),
-            "--peer-config",
-            f"/home/horali/.config/colab-cli/worker_{peer_id}.json",
         ]
+        if self._config_path_override is None:
+            cmd.extend(["--peer-config", f"/home/horali/.config/colab-cli/worker_{peer_id}.json"])
         clean_req = (require_accelerator or "").strip().upper()
         if clean_req:
             cmd.extend(["--require-accelerator", clean_req])
@@ -548,7 +566,11 @@ class ColabRunner:
 
     def clone_session_to_slot(self, src_session: str, *, slot_id: int) -> tuple["ColabRunner", str]:
         """Clone an active VM session into an isolated slot config with an independent kernel."""
-        slot_cfg = f"/home/horali/.config/colab-cli/worker_{self.worker_id}_slot_{int(slot_id)}.json"
+        if self._config_path_override is not None:
+            base_cfg = Path(self._config_path_override)
+            slot_cfg = base_cfg.with_name(f"{base_cfg.stem}_slot_{int(slot_id)}.json").as_posix()
+        else:
+            slot_cfg = f"/home/horali/.config/colab-cli/worker_{self.worker_id}_slot_{int(slot_id)}.json"
         slot_session = f"{src_session}_slot_{int(slot_id)}"
         cmd = [
             WSL_COLAB_PYTHON,

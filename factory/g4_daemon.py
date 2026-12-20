@@ -19,8 +19,10 @@ from .colab_runner import (
     ColabRunner,
     ColabRunnerError,
     ColabSessionLostError,
+    WSL_ENV_SCRIPT,
     WrongGpuError,
     estimate_cu_burn,
+    make_wsl_runner,
     parse_nvidia_smi_vram_gb,
 )
 from .data_feeder import DEFAULT_CATALOG_PATH, refill_queue
@@ -502,7 +504,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG_PATH))
+    parser.add_argument("--env-script", default=WSL_ENV_SCRIPT, help="WSL env script to source before colab commands")
+    parser.add_argument("--config-wsl", default=None, help="Optional explicit WSL colab-cli session config JSON path")
     args = parser.parse_args(argv)
+
+    runner = None
+    if args.env_script != WSL_ENV_SCRIPT or args.config_wsl:
+        runner = ColabRunner(
+            worker_id=args.worker_id,
+            command_runner=make_wsl_runner(args.env_script),
+            logs_dir=DEFAULT_LOGS_DIR,
+            config_path_override=args.config_wsl,
+        )
 
     daemon = G4Daemon(
         worker_id=args.worker_id,
@@ -517,6 +530,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         feed_hook=args.feed_hook,
         prefer_h100=args.prefer_h100,
         db=QueueDB(args.db),
+        runner=runner,
         catalog_path=args.catalog,
     )
     return daemon.run_forever(once=args.once)
