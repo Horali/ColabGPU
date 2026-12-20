@@ -312,12 +312,24 @@ def main() -> int:
 
         _log(f"[overlay] Uploading {overlay_zip_path.name} ({overlay_zip_path.stat().st_size:,} bytes)...")
         overlay_wsl = win_to_wsl_path(str(overlay_zip_path))
-        runner._invoke(
-            ["upload", "-s", args.session, overlay_wsl, remote_overlay_zip],
-            use_worker_config=True,
-            timeout_s=90.0,
-            check=True,
-        )
+        ov_ok = False
+        ov_err: Exception | None = None
+        for ov_att in range(1, 7):
+            try:
+                runner._invoke(
+                    ["upload", "-s", args.session, overlay_wsl, remote_overlay_zip],
+                    use_worker_config=True,
+                    timeout_s=90.0,
+                    check=True,
+                )
+                ov_ok = True
+                break
+            except Exception as exc:
+                ov_err = exc
+                _log(f"[overlay retry {ov_att}/6] {str(exc)[:180]}")
+                time.sleep(min(15.0, 3.0 * ov_att))
+        if not ov_ok:
+            raise ColabRunnerError(f"Overlay upload failed after 6 attempts: {ov_err}")
 
         setup_res = runner._exec_inline(
             args.session,
@@ -328,7 +340,7 @@ def main() -> int:
                 remote_work_dir=remote_work_dir,
             ),
             timeout_s=420.0,
-            retries=1,
+            retries=2,
         )
         _append_raw(setup_res.stdout)
         if "SETUP_OK" not in (setup_res.stdout or ""):
@@ -453,6 +465,9 @@ def main() -> int:
         (out_dir_local / "summary_exact_slots.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
         _log("SUMMARY_JSON:" + json.dumps({"ok": summary["ok"], "done_slots": list(completed_slots.keys())}))
         return 0 if summary["ok"] else 1
+    except Exception as exc:
+        _log(f"[FATAL] {type(exc).__name__}: {exc}")
+        raise
     finally:
         if provisioned:
             try:
