@@ -175,6 +175,27 @@ h3 {
   color: var(--accent);
   font-size: 13px;
 }
+#cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 385px), 1fr));
+}
+#cards article {
+  min-width: 0;
+  container-type: inline-size;
+}
+@container (max-width: 430px) {
+  .row,
+  footer {
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .timing {
+    gap: 5px;
+  }
+  .hardware {
+    padding-inline: 6px;
+  }
+}
 .pair,
 #finished {
   display: grid;

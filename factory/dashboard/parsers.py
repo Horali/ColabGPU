@@ -1078,6 +1078,7 @@ def extract_milestones(
     watchdog_rows: Sequence[Mapping[str, Any]],
     cpu_log_name: str | None = None,
     cpu_log_tail: str = "",
+    cpu_logs: dict[str, str] | None = None,
     limit: int = 40,
 ) -> list[dict[str, Any]]:
     """Build a newest-first milestone/activity feed combining live logs, queue, daemon, and watchdog."""
@@ -1198,7 +1199,10 @@ def extract_milestones(
             _push(ts, "warn", "RETRY", "Worker reported retry/error", msg[:140], dedupe=f"dm:{ts}:{msg[:40]}")
 
     # 4. CPU sidecar log highlights
+    tails = dict(cpu_logs or {})
     if cpu_log_name and cpu_log_tail:
+        tails[cpu_log_name] = cpu_log_tail
+    for cpu_log_name, cpu_log_tail in tails.items():
         specs = parse_cpu_sidecar_log_specs(cpu_log_tail)
         if specs:
             _push(

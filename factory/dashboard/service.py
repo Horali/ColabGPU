@@ -34,31 +34,26 @@ _MAX_PROGRESS_READ_BYTES = 262_144
 _MIN_WSL_POLL_INTERVAL_S = 20.0
 _WSL_CMD_TIMEOUT_S = 12.0
 
-_UPLOAD_PART_RE = re.compile(r"cpu_worker\.json\s+upload\s+.*?\.part(\d+)", re.I)
+_CPU_START = re.compile(r"Starting isolated High-RAM CPU session '([^']+)'")
+_UPLOAD_PART_RE = re.compile(r"[/\\](chunk_[\w.-]+)[/\\].*?\.part(\d+).*?/content/jobs/([\w.-]+)/")
 
 
-def default_probe_cpu_upload_chunks(logs_dir: Path, job_name: str) -> tuple[int, int] | None:
-    """Read-only probe for active chunked bundle upload progress of the CPU sidecar."""
-    if not logs_dir.is_dir():
-        return None
-    cutoff = time.time() - 3600.0
-    stem_tokens = [tok for tok in job_name.lower().split("_") if len(tok) >= 3]
-    chunk_dirs = [p for p in logs_dir.glob("chunk_*") if p.is_dir() and p.stat().st_mtime >= cutoff]
-    if not chunk_dirs:
-        return None
+def _upload_progress(logs_dir: Path, lines: list[str]) -> dict[str, tuple[int, int]]:
+    """Match each zero-based part to its own staging folder and remote job."""
+    chunks = {}
+    for line in lines:
+        match = _UPLOAD_PART_RE.search(line)
+        if match and " upload " in line:
+            folder, index, job = match.groups()
+            total = sum(1 for _ in (logs_dir / folder).glob("*.part*"))
+            if total:
+                chunks[job] = (min(int(index), total), total)
+    return chunks
 
-    def _score(d: Path) -> tuple[int, float]:
-        low = d.name.lower()
-        hits = sum(1 for tok in stem_tokens if tok in low)
-        return (hits, d.stat().st_mtime)
 
-    chunk_dir = max(chunk_dirs, key=_score)
-    total_parts = sum(1 for _ in chunk_dir.glob("*.part*"))
-    if total_parts <= 0:
-        return None
-
+def _probe_uploads(logs_dir: Path) -> dict[str, tuple[int, int]]:
     if os.name != "nt":
-        return None
+        return {}
     no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run(
@@ -77,18 +72,11 @@ def default_probe_cpu_upload_chunks(logs_dir: Path, job_name: str) -> tuple[int,
             stdin=subprocess.DEVNULL,
             creationflags=no_window,
         )
-        if proc.returncode != 0:
-            return None
-        matches = [
-            int(m.group(1)) for line in (proc.stdout or "").splitlines()
-            if job_name in line and (m := _UPLOAD_PART_RE.search(line))
-        ]
-        if not matches:
-            return None
-        done_parts = min(max(matches), total_parts)
-        return (done_parts, total_parts)
+        if proc.returncode == 0:
+            return _upload_progress(logs_dir, proc.stdout.splitlines())
     except (OSError, subprocess.SubprocessError):
-        return None
+        pass
+    return {}
 
 
 def _read_tail_bytes(path: Path, max_bytes: int = _MAX_TAIL_READ_BYTES) -> tuple[str, int]:
@@ -232,7 +220,7 @@ class DashboardService:
         self.wsl_poll_interval_s = max(_MIN_WSL_POLL_INTERVAL_S, float(wsl_poll_interval_s))
         self.enable_wsl = bool(enable_wsl)
         self._wsl_probe_fn = wsl_probe_fn or default_readonly_wsl_probe
-        self._upload_chunk_probe_fn = upload_chunk_probe_fn or default_probe_cpu_upload_chunks
+        self._upload_chunk_probe_fn = upload_chunk_probe_fn
         self._pid_alive_fn = pid_alive_fn
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.started_monotonic = time.monotonic()
@@ -300,18 +288,15 @@ class DashboardService:
             if not payload["usage"] and payload["error"] and self._wsl_cache.get("usage"):
                 payload["usage"] = self._wsl_cache["usage"]
             self._wsl_cache = payload
-        # Keep process discovery off the HTTP request threads.
+        # Sample all uploads once per background poll, never on HTTP threads.
         chunks = {}
-        if any(s.get("kind") == "cpu" for s in payload["sessions"]):
-            try:
-                path = self._find_latest_cpu_sidecar_log([])
-                if path:
-                    text, _ = _read_head_and_tail(path)
-                    if "Uploading " in text and "Bundle upload complete" not in text and "[status]" not in text:
-                        name = path.stem[4:]
-                        chunks[name] = self._upload_chunk_probe_fn(self.logs_dir, name)
-            except OSError:
-                pass  # A temporary upload directory may disappear between samples.
+        if payload["sessions"]:
+            if self._upload_chunk_probe_fn:
+                for path in self._cpu_logs([]).values():
+                    name = path.stem[4:]
+                    chunks[name] = self._upload_chunk_probe_fn(self.logs_dir, name)
+            elif self.enable_wsl:
+                chunks = _probe_uploads(self.logs_dir)
         with self._lock:
             self._upload_chunks = chunks
         return dict(payload)
@@ -455,6 +440,26 @@ class DashboardService:
                 except ValueError:
                     pass
         return self.logs_dir / f"job_{job['name']}.log"
+
+    def _cpu_logs(self, jobs: list[dict[str, Any]]) -> dict[str, Path]:
+        """Find the latest run per isolated CPU session, newest first."""
+        known = {j["name"] for j in jobs}
+        paths = [p for p in self.logs_dir.glob("job_*.log") if p.stem[4:] not in known]
+        logs = {}
+        seen = set()
+        for path in sorted(paths, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            try:
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    match = _CPU_START.search(stream.read(4096))
+                if not match or match[1] in seen:
+                    continue
+                seen.add(match[1])
+                tail, _ = _read_tail_bytes(path, 4096)
+                if "Stopped '" not in tail and "Stopping ONLY isolated" not in tail:
+                    logs[match[1]] = path
+            except OSError:
+                continue
+        return logs
 
     def _find_latest_cpu_sidecar_log(self, jobs: list[dict[str, Any]]) -> Path | None:
         if not self.logs_dir.is_dir():
@@ -829,16 +834,32 @@ class DashboardService:
                 )
 
         # High-RAM CPU sidecar card info
-        cpu_log_path = self._find_latest_cpu_sidecar_log(jobs)
-        cpu_log_text, cpu_log_bytes = _read_head_and_tail(cpu_log_path) if cpu_log_path else ("", 0)
-        cpu_log_tail = cpu_log_text[-32_768:] if cpu_log_text else ""
-        active_cpu = cpu_sessions[0] if cpu_sessions else None
-        cpu_sidecar = self._build_cpu_sidecar_state(
-            active_cpu=active_cpu,
-            cpu_log_path=cpu_log_path,
-            cpu_log_text=cpu_log_text,
-            now_utc=now_utc,
-        )
+        # Colab lists unnamed endpoints from other configs as "?".
+        # The parser gives these the same default name. Use distinct log headers
+        # for their local aliases, without guessing which endpoint owns each.
+        logs = self._cpu_logs(jobs)
+        sidecars = []
+        cpu_tails = {}
+        names = [cpu["name"] for cpu in cpu_sessions]
+        available = [name for name in logs if name not in names]
+        for cpu in sorted(cpu_sessions, key=lambda c: c["name"]):
+            name = cpu["name"]
+            if names.count(name) > 1:
+                cpu["endpoint"] = None
+            if name == DEFAULT_CPU_SESSION and (name not in logs or any(c["session_name"] == name for c in sidecars)):
+                name = available.pop(0) if available else f"CPU {len(sidecars) + 1}"
+                cpu["name"] = name
+            path = logs.get(name)
+            text, size = _read_head_and_tail(path) if path else ("", 0)
+            state = self._build_cpu_sidecar_state(
+                active_cpu=cpu, cpu_log_path=path, cpu_log_text=text, now_utc=now_utc,
+            )
+            state["log_bytes"] = size
+            if path:
+                state["log_source"] = f"job:{path.stem[4:]}"
+                cpu_tails[path.stem[4:]] = text[-32_768:]
+            sidecars.append(state)
+        sidecars.sort(key=lambda c: c["session_name"])
 
         # Compute Units gauge
         usage = wsl.get("usage") or {}
@@ -872,6 +893,13 @@ class DashboardService:
                 attempt_elapsed_h=attempt_h,
                 status=job["status"],
             )
+            with self._lock:
+                upload = self._upload_chunks.get(job["name"])
+            if upload and prog["source"] == "time":
+                done, total = upload
+                prog.update(source="upload", phase="Uploading bundle", unit="chunks",
+                            current=done, total=total, percent=round(100 * done / total, 1),
+                            label=f"{done} / {total} upload chunks")
             prog["detached"] = bool(
                 log_text.rstrip().endswith("Connection was lost.")
                 and latest_wd and latest_wd.get("job") == job["name"]
@@ -900,11 +928,12 @@ class DashboardService:
                 }
             )
 
-        # Promote active concurrent High-RAM CPU sidecar into active_jobs & queue board
-        if cpu_sidecar["active"] and cpu_sidecar.get("job_name"):
+        for cpu_sidecar in sidecars:
+            if not cpu_sidecar["job_name"]:
+                continue
             active_jobs.append(
                 {
-                    "id": "CPU",
+                    "id": cpu_sidecar["session_name"],
                     "kind": "cpu_sidecar",
                     "name": cpu_sidecar["job_name"],
                     "project": cpu_sidecar["project"],
@@ -918,8 +947,8 @@ class DashboardService:
                     "max_hours": 3.0,
                     "started_at": cpu_sidecar["started_at"],
                     "est_cu": round(float(cpu_sidecar["est_cu"]), 2),
-                    "log_bytes": cpu_log_bytes,
-                    "log_source": "cpu_sidecar",
+                    "log_bytes": cpu_sidecar["log_bytes"],
+                    "log_source": cpu_sidecar["log_source"],
                     "progress": cpu_sidecar["progress"],
                     "telemetry": {
                         "cpus": cpu_sidecar["cpus"],
@@ -977,12 +1006,13 @@ class DashboardService:
                     }
                 )
 
-        # Promote active CPU sidecar into Queue Status Board and sort running jobs first
-        if cpu_sidecar["active"] and cpu_sidecar.get("job_name"):
+        for cpu_sidecar in sidecars:
+            if not cpu_sidecar["job_name"]:
+                continue
             counts["running"] += 1
             queue_rows.append(
                 {
-                    "id": "CPU",
+                    "id": cpu_sidecar["session_name"],
                     "name": cpu_sidecar["job_name"],
                     "project": cpu_sidecar["project"],
                     "status": "running",
@@ -994,7 +1024,7 @@ class DashboardService:
                     "cu_estimate": round(float(cpu_sidecar["est_cu"]), 2),
                     "started_at": cpu_sidecar["started_at"],
                     "finished_at": None,
-                    "log_source": "cpu_sidecar",
+                    "log_source": cpu_sidecar["log_source"],
                     "is_sidecar": True,
                 }
             )
@@ -1026,8 +1056,7 @@ class DashboardService:
             exports_by_job=exports_by_job,
             daemon_tail=daemon_tail,
             watchdog_rows=wd_rows,
-            cpu_log_name=cpu_log_path.stem[4:] if cpu_log_path else None,
-            cpu_log_tail=cpu_log_tail,
+            cpu_logs=cpu_tails,
         )
 
         return {
@@ -1042,7 +1071,10 @@ class DashboardService:
                 "uptime_s": round(max(0.0, time.monotonic() - self.started_monotonic), 1),
             },
             "sessions": gpu_sessions,
-            "cpu_sidecar": cpu_sidecar,
+            "cpu_sidecars": sidecars,
+            "cpu_sidecar": sidecars[0] if sidecars else self._build_cpu_sidecar_state(
+                active_cpu=None, cpu_log_path=None, cpu_log_text="", now_utc=now_utc,
+            ),
             "cu": {
                 "balance": round(float(cu_balance), 2) if cu_balance is not None else None,
                 "rate": round(float(cu_rate), 2) if cu_rate is not None else None,

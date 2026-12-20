@@ -440,6 +440,39 @@ def test_cpu_sidecar_promoted_into_active_jobs_and_queue(tmp_path: Path) -> None
     assert snap["queue"]["jobs"][1]["status"] == "running"
 
 
+def test_concurrent_cpu_uploads(tmp_path: Path) -> None:
+    from factory.dashboard.service import _upload_progress
+
+    root = _make_synthetic_factory(tmp_path)
+    logs = root / "logs"
+    lines = []
+    for suffix, alias, index in [("a", "", 1), ("b", "_2", 2)]:
+        job = f"dc2_top1_cpu2{suffix}"
+        (logs / f"job_{job}.log").write_text(
+            f"Starting isolated High-RAM CPU session 'cpu_highram_sidecar{alias}'\n"
+            f"Uploading same.zip (123 bytes) -> /content/jobs/{job}...\n"
+        )
+        folder = logs / f"chunk_{suffix}"
+        folder.mkdir()
+        for part in range(index + 2):
+            (folder / f"same.zip.part{part:04}").touch()
+        lines.append(f"colab upload /logs/{folder.name}/same.zip.part{index:04} /content/jobs/{job}/.same.zip")
+    chunks = _upload_progress(logs, lines)
+    cpu = {"name": "cpu_highram_sidecar", "kind": "cpu"}
+    svc = DashboardService(
+        root, wsl_probe_fn=lambda: {"sessions": [cpu, cpu]},
+        upload_chunk_probe_fn=lambda _, name: chunks[name],
+    )
+    svc.poll_wsl_once()
+    snapshot = svc.get_snapshot()
+    assert snapshot["queue"]["counts"]["running"] == 3
+    a, b = snapshot["cpu_sidecars"]
+    assert (a["job_name"], a["upload_done"], a["upload_total"]) == ("dc2_top1_cpu2a", 1, 3)
+    assert (b["job_name"], b["upload_done"], b["upload_total"]) == ("dc2_top1_cpu2b", 2, 4)
+    for card in (a, b):
+        assert svc.get_logs(card["log_source"])["path_name"] == f"job_{card['job_name']}.log"
+
+
 def test_busy_port_raises_clean_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))

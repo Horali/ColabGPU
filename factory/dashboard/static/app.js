@@ -61,6 +61,7 @@ function card(s, j, cpu = false) {
     hw = cpu
       ? `${s.cpus} vCPU · ${fmt(s.ram_gb)} GiB`
       : `${esc(s.hardware)} · ${fmt(s.default_vram_gb)} GB`;
+  const uploading = p.source === "upload";
   const capped = p.source === "time" || p.eta_note?.startsWith("to ");
   const stage = (
     j && p.source === "time"
@@ -68,9 +69,13 @@ function card(s, j, cpu = false) {
       : p.phase || "Waiting for a job"
   )
     .replace(/Remote CPU Training · pid \d+/, "Model training")
-    .replace("Remote CPU Training", "Training");
-  const label =
-    p.source === "time"
+    .replace("Remote CPU Training", "Training")
+    .replace("Uploading Bundle to Colab", "Uploading bundle");
+  const label = uploading
+    ? p.unit === "chunks"
+      ? `${p.current} / ${p.total} chunks`
+      : "Waiting for upload data"
+    : p.source === "time"
       ? `${fmt(p.total)}h time limit`
       : (p.label || "").replace(/\s*\([\d.]+%\)$/, "");
   const stats = cpu
@@ -91,10 +96,10 @@ function card(s, j, cpu = false) {
       );
   return `<article class="panel">
     <div class="row"><strong class="hardware">${icon(cpu ? "cpu" : "gpu")}${hw}</strong>
-    <span>${esc(s.session_name || s.name)}</span><button class="link" data-log="${esc(j?.log_source || (cpu ? "cpu_sidecar" : "active"))}">${icon("log")} Logs</button></div>
-    <h3>${esc(j?.name || "Idle")}</h3><div class="row phase">${esc(stage)}<b>${p.percent == null ? "—" : fmt(p.percent) + "%"}</b></div>
-    <i><em style="width:${Math.min(100, p.percent || 0)}%"></em></i>
-    <div class="row timing"><span>${esc(label)}</span>${icon("clock")} ${hours(p.total_elapsed_h)} elapsed <span>·</span> ${hours(p.eta_h)} ${capped ? "to cap" : "left"}</div>
+    <span>${esc(s.session_name || s.name)}</span><button class="link" ${cpu && !j ? "disabled" : ""} data-log="${esc(j?.log_source || "active")}">${icon("log")} Logs</button></div>
+    <h3>${esc(j?.name || "Idle")}</h3><div class="row phase">${esc(stage)}<b>${p.percent == null || (uploading && p.unit !== "chunks") ? "—" : fmt(p.percent) + "%"}</b></div>
+    <i><em style="width:${uploading && p.unit !== "chunks" ? 0 : Math.min(100, p.percent || 0)}%"></em></i>
+    <div class="row timing"><span>${esc(label)}</span>${icon("clock")} ${hours(p.total_elapsed_h)} elapsed <span>·</span> ${hours(p.eta_h)} ${capped ? "to cap" : uploading ? "to upload" : "left"}</div>
     <div class="note">${p.detached ? "Remote kernel active · Log stream detached, auto-resuming" : p.recent_error ? "Check the latest log" : ""}</div>
     <footer>${stats}<div>${fmt(s.cu_rate, 2)} CU/hr</div></footer>
   </article>`;
@@ -106,15 +111,12 @@ function overview() {
     const index = jobs.findIndex((j) => j.worker_id === worker);
     return card(s, jobs.splice(index < 0 ? 0 : index, 1)[0]);
   });
-  const cpu = data.cpu_sidecar;
-  if (cpu.active)
-    cards.push(
-      card(
-        cpu,
-        data.active_jobs.find((j) => j.kind === "cpu_sidecar"),
-        true,
-      ),
+  for (const cpu of data.cpu_sidecars) {
+    const job = data.active_jobs.find(
+      (j) => j.kind === "cpu_sidecar" && j.id === cpu.session_name,
     );
+    cards.push(card(cpu, job, true));
+  }
   $("#cards").innerHTML = cards.join("") || "No active sessions";
   $("#finished").innerHTML =
     data.exports
@@ -418,23 +420,27 @@ function render() {
   const c = data.cu,
     workers = data.workers;
   $("#summary").innerHTML =
-    `<strong>${data.sessions.length} GPU + ${Number(data.cpu_sidecar.active)} CPU</strong>
+    `<strong>${data.sessions.length} GPU + ${data.cpu_sidecars.length} CPU</strong>
     <span>Balance <b>${fmt(c.balance, 2)} CU</b></span><span>Burn <b>${fmt(c.rate, 2)} CU/hr</b></span>
     <span>Ledger <b>${fmt(c.ledger_used)} / ${fmt(c.ledger_cap)} CU</b></span>
     ${workers.map((w) => `<span class="state ${w.alive ? "running" : "failed"}">${esc(w.label)} ${w.alive ? "online" : "offline"}</span>`).join("")}`;
   const sources = {
     active: "Active GPU Job",
-    cpu_sidecar: "Active CPU Sidecar",
+    ...Object.fromEntries(
+      data.cpu_sidecars
+        .filter((cpu) => cpu.job_name)
+        .map((cpu) => [cpu.log_source, "CPU / " + cpu.job_name]),
+    ),
     watchdog: "Watchdog",
     worker_1: "Worker 1",
   };
   const options =
     Object.entries(sources)
-      .map(([id, label]) => `<option value="${id}">${label}</option>`)
+      .map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`)
       .join("") +
     '<optgroup label="Job history">' +
     data.log_sources
-      .filter((s) => s.group === "jobs")
+      .filter((s) => s.group === "jobs" && !Object.hasOwn(sources, s.id))
       .map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`)
       .join("") +
     "</optgroup>";
