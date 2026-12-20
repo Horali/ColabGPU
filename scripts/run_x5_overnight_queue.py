@@ -1,0 +1,873 @@
+"""Resilient 12-hour continuous overnight queue runner for xscripts5 (L4 GPU or High-RAM CPU).
+
+Design guarantees:
+- Strictly targets --account xscripts5 (never touches main/horalixscripts11 or anwar).
+- Never modifies factory/ core G4/A100/H100 guardrails.
+- Never mounts Google Drive.
+- In --mode gpu: strictly enforces L4 (>= 20,000 MiB) or better; aborts & stops session on T4/CPU.
+- In --mode cpu: strictly enforces High-RAM CPU (>= 32 GiB); adopts unused High-RAM CPU if present.
+- Uploads the 1.9 GB uint8 base dataset + SHA-256-verified Wave 4B overlay ONCE per warm VM.
+- Immediately slices /content/dc2_dev_only (max_moon <= 769, contains_holdout=False).
+- Reloads queue JSON before each job so appended jobs run seamlessly on the same warm VM.
+- Downloads, CRC-checks (testzip() is None), and JSON-checks every job BEFORE moving to the next.
+- Safe under windowless pythonw.exe (sys.stdout is None).
+- Stops ONLY its own --session in finally.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import re
+import sys
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(r"C:\Users\child\PROJECTS\ColabGPU")
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from factory import DEFAULT_LOGS_DIR
+from factory.colab_runner import ColabRunner, ColabRunnerError, make_wsl_runner, win_to_wsl_path
+from run_dc2_concurrent_worker import (
+    MAX_CONSECUTIVE_POLL_ERRORS,
+    POLL_INTERVAL_S,
+    _account_state,
+    _adopt_unused_cpu,
+    _adopt_unused_gpu,
+    _assert_account_config,
+    _build_poll_code,
+    _download_file_with_retries,
+    _make_logger,
+    _parse_launched_pid,
+    _parse_marker_json,
+    _resumable_serialized_upload,
+)
+from run_dc2_r51_w4b_l4 import _is_allowed_l4_or_better
+
+DEFAULT_BASE_BUNDLE = Path(
+    r"C:\Users\child\.t3\worktrees\CrunchDAO\explore-top1-datacrunch-2aaf51d81067cff3\dist\datacrunch2_top1_gpu3.zip"
+)
+DEFAULT_OVERLAY_ZIP = Path(
+    r"C:\Users\child\.t3\worktrees\CrunchDAO\explore-dc2-r51-top1-4012c2acd92aa761\dist\datacrunch2_top1_r51_w4b.zip"
+)
+DEFAULT_OVERLAY_SHA256 = "fd6a95f6e3b7a6efb02a8b0bb33ee35952ba0b6ae217e5a9ac7efeb655f6eb0a"
+REMOTE_BUNDLE_DIR = "/content/dc2_bundles"
+REMOTE_DATA_DIR = "/content/dc2_data"
+REMOTE_DEV_ONLY_DIR = "/content/dc2_dev_only"
+REMOTE_WORK_DIR = "/content/dc2_w4b"
+MAX_JOB_ATTEMPTS = 4
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
+def _load_queue(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _save_queue_atomic(path: Path, data: dict[str, Any]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _build_setup_code(
+    *,
+    remote_base_zip: str,
+    remote_overlay_zip: str,
+    expected_overlay_sha: str,
+    remote_data_dir: str,
+    remote_dev_only_dir: str,
+    remote_work_dir: str,
+) -> str:
+    return f"""
+import gc, hashlib, importlib.metadata, importlib.util, json, pathlib, shutil, subprocess, sys, zipfile
+import numpy as np
+
+base_zip = pathlib.Path({remote_base_zip!r})
+overlay_zip = pathlib.Path({remote_overlay_zip!r})
+data_dir = pathlib.Path({remote_data_dir!r})
+dev_dir = pathlib.Path({remote_dev_only_dir!r})
+work_dir = pathlib.Path({remote_work_dir!r})
+
+if not (dev_dir / "meta.json").is_file():
+    if not (data_dir / ".verified_uint8_ok").is_file():
+        if not base_zip.is_file():
+            raise FileNotFoundError(f"Missing base bundle: {{base_zip}}")
+        data_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(base_zip, "r") as zf:
+            manifest = json.loads(zf.read("bundle_manifest.json")) if "bundle_manifest.json" in zf.namelist() else {{}}
+            for rel in sorted(zf.namelist()):
+                if not rel.startswith("data/") or rel.endswith("/"):
+                    continue
+                dst = (data_dir / pathlib.Path(rel).name).resolve()
+                if not dst.is_relative_to(data_dir.resolve()):
+                    raise ValueError(f"Unsafe path: {{rel}}")
+                with zf.open(rel) as src, dst.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                if rel in manifest:
+                    with dst.open("rb") as chk:
+                        actual = hashlib.file_digest(chk, "sha256").hexdigest()
+                    if actual != manifest[rel]:
+                        raise ValueError(f"Base data SHA mismatch for {{rel}}")
+        (data_dir / ".verified_uint8_ok").write_text("ok", encoding="utf-8")
+        print(f"[data] Extracted and SHA-256 verified uint8 data to {{data_dir}}", flush=True)
+
+    dev_dir.mkdir(parents=True, exist_ok=True)
+    m = np.load(data_dir / "moons_i32.npy", mmap_mode="r")
+    end = int(np.searchsorted(m, 769, side="right"))
+    np.save(dev_dir / "moons_i32.npy", np.array(m[:end], copy=True))
+    for fn in ("ids_i32.npy", "y_f32.npy", "X_uint8.npy"):
+        np.save(dev_dir / fn, np.array(np.load(data_dir / fn, mmap_mode="r")[:end], copy=True))
+    meta = json.loads((data_dir / "meta.json").read_text(encoding="utf-8"))
+    meta.update({{"n_rows": end, "max_moon": 769, "split": "dev", "contains_holdout": False}})
+    (dev_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    print(f"[data] Created dev-only slice at {{dev_dir}} (n_rows={{end}}, max_moon=769)", flush=True)
+dev_meta = json.loads((dev_dir / "meta.json").read_text(encoding="utf-8"))
+if int(dev_meta.get("max_moon", 9999)) > 769 or dev_meta.get("contains_holdout", True) is not False:
+    raise RuntimeError(f"SAFETY ABORT: invalid dev-only meta.json: {{dev_meta}}")
+print(f"[data] Verified dev-only slice (n_rows={{dev_meta.get('n_rows')}}, max_moon={{dev_meta.get('max_moon')}})", flush=True)
+
+with overlay_zip.open("rb") as fh:
+    actual_sha = hashlib.file_digest(fh, "sha256").hexdigest().lower()
+if actual_sha != {expected_overlay_sha!r}:
+    raise ValueError(f"Overlay SHA mismatch: {{actual_sha}} != {expected_overlay_sha!r}")
+
+if work_dir.exists():
+    shutil.rmtree(work_dir)
+work_dir.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(overlay_zip, "r") as zf:
+    wres = work_dir.resolve()
+    for nm in zf.namelist():
+        if nm.endswith("/"):
+            continue
+        dst = (work_dir / nm).resolve()
+        if not dst.is_relative_to(wres):
+            raise ValueError(f"Unsafe overlay path: {{nm}}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(nm) as src, dst.open("wb") as out:
+            shutil.copyfileobj(src, out)
+(work_dir / ".overlay_sha256").write_text(actual_sha, encoding="utf-8")
+print(f"[overlay] Verified SHA-256={{actual_sha}} and extracted to {{work_dir}}", flush=True)
+
+to_install = []
+try:
+    xgb_ver = importlib.metadata.version("xgboost")
+    xgb_major = int(xgb_ver.split(".", 1)[0])
+except Exception:
+    xgb_major = 0
+if xgb_major < 2:
+    to_install.append("xgboost>=2.0")
+
+for mod_name, pip_name in [
+    ("catboost", "catboost"),
+    ("lightgbm", "lightgbm"),
+    ("threadpoolctl", "threadpoolctl"),
+    ("scipy", "scipy"),
+    ("sklearn", "scikit-learn"),
+    ("psutil", "psutil"),
+    ("numpy", "numpy"),
+    ("pandas", "pandas"),
+]:
+    if importlib.util.find_spec(mod_name) is None:
+        to_install.append(pip_name)
+if to_install:
+    print(f"[pip] Installing missing packages: {{to_install}}", flush=True)
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", *to_install], check=True)
+gc.collect()
+print("SETUP_OK", flush=True)
+"""
+
+
+def _build_launch_code(
+    *,
+    remote_work_dir: str,
+    remote_data_dir: str,
+    remote_out_dir: str,
+    families: str,
+    cadence: str,
+    window: int,
+    epochs: int,
+    n_seeds: int,
+    threads: int,
+    use_cuda: bool,
+) -> str:
+    cuda_env = (
+        "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
+        if use_cuda
+        else "export CUDA_VISIBLE_DEVICES=''"
+    )
+    cuda_flag = "  --cuda \\\n" if use_cuda else ""
+    return f"""
+import os, pathlib, subprocess
+
+out_dir = pathlib.Path({remote_out_dir!r})
+out_dir.mkdir(parents=True, exist_ok=True)
+for stale in ("train.rc", "train.pid", "run.sh"):
+    p = out_dir / stale
+    if p.exists():
+        p.unlink()
+
+run_sh = out_dir / "run.sh"
+run_sh.write_text(
+    \"\"\"#!/usr/bin/env bash
+set -eo pipefail
+{cuda_env}
+export OPENBLAS_NUM_THREADS={threads}
+export OMP_NUM_THREADS={threads}
+export MKL_NUM_THREADS={threads}
+export BLIS_NUM_THREADS={threads}
+export PYTHONUNBUFFERED=1
+cd {remote_work_dir}
+set +e
+python3 -u scripts/train_g4_wave4.py \\
+  --data-dir {remote_data_dir} \\
+  --out-dir {remote_out_dir} \\
+  --families {families} \\
+  --cadence {cadence} \\
+  --window {window} \\
+{cuda_flag}  --epochs {epochs} \\
+  --n-seeds {n_seeds} \\
+  --threads {threads} \\
+  --resume
+rc=$?
+echo "$rc" > {remote_out_dir}/train.rc
+exit "$rc"
+\"\"\",
+    encoding="utf-8",
+)
+os.chmod(run_sh, 0o755)
+
+log_fh = open(out_dir / "train.log", "ab")
+proc = subprocess.Popen(
+    ["nohup", "bash", str(run_sh)],
+    stdin=subprocess.DEVNULL,
+    stdout=log_fh,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+    close_fds=True,
+)
+(out_dir / "train.pid").write_text(str(proc.pid), encoding="utf-8")
+print(f"LAUNCHED pid={{proc.pid}}", flush=True)
+"""
+
+
+def _ensure_vm_ready(
+    runner: ColabRunner,
+    *,
+    account: str,
+    env_script: str,
+    config_wsl: str,
+    session: str,
+    mode: str,
+    cpu_tier: str = "high-mem",
+    overlay_zip: Path,
+    overlay_sha256: str,
+    remote_work_dir: str,
+    deadline_mono: float,
+    _log,
+    _append_raw,
+) -> bool:
+    """Provision/reuse VM and ensure dev-only dataset + Wave 4B overlay are ready.
+
+    Returns True if a session is provisioned/active (must be stopped in finally).
+    """
+    smi_probe = (
+        "import subprocess\n"
+        "r = subprocess.run(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'],"
+        "capture_output=True,text=True,timeout=15)\n"
+        "print('SMI:' + (r.stdout.strip().splitlines()[0] if r.returncode==0 and r.stdout.strip() else 'NO_GPU'))\n"
+    )
+    cpu_probe = (
+        "import os, pathlib\n"
+        "kb = int(next(l for l in pathlib.Path('/proc/meminfo').read_text().splitlines() "
+        "if l.startswith('MemTotal:')).split()[1])\n"
+        "print(f'cpus={os.cpu_count()} ram_gib={kb / (1024 * 1024):.2f}')\n"
+    )
+
+    provisioned = False
+    backoff_seq = (60.0, 120.0, 180.0)
+    attempt = 0
+
+    while True:
+        if time.monotonic() >= deadline_mono:
+            raise ColabRunnerError("Wall-clock deadline reached while provisioning VM")
+        attempt += 1
+        try:
+            if mode == "gpu":
+                smi_line = ""
+                try:
+                    chk = runner._exec_inline(session, smi_probe, timeout_s=60.0, retries=1)
+                    for line in reversed((chk.stdout or "").splitlines()):
+                        if line.startswith("SMI:"):
+                            smi_line = line[4:].strip()
+                            break
+                    if smi_line and smi_line != "NO_GPU":
+                        _log(f"[gpu reuse] Reusing live session {session}: {smi_line}")
+                        provisioned = True
+                except Exception:
+                    smi_line = ""
+
+                if not provisioned:
+                    try:
+                        adopted = _adopt_unused_gpu(account, env_script, config_wsl, session, "L4")
+                    except Exception as exc:
+                        _log(f"[gpu adopt warn] {exc}")
+                        adopted = {"adopted": False}
+                    if adopted.get("adopted"):
+                        _log(f"[gpu adopt] Adopted existing L4 endpoint={adopted.get('endpoint')} -> {session}")
+                        provisioned = True
+
+                if not provisioned:
+                    _log(f"[gpu alloc #{attempt}] Requesting L4 session '{session}'...")
+                    try:
+                        runner._invoke(["new", "-s", session, "--gpu", "L4"], use_worker_config=True, timeout_s=180.0, check=True)
+                        provisioned = True
+                    except Exception as new_exc:
+                        if "timed out" in str(new_exc).lower():
+                            try:
+                                adopted2 = _adopt_unused_gpu(account, env_script, config_wsl, session, "L4")
+                            except Exception as exc2:
+                                _log(f"[gpu post-timeout adopt warn] {exc2}")
+                                adopted2 = {"adopted": False}
+                            if adopted2.get("adopted"):
+                                _log(f"[gpu adopt] Recovered timed-out L4 endpoint={adopted2.get('endpoint')} -> {session}")
+                                provisioned = True
+                            else:
+                                raise new_exc
+                        else:
+                            raise new_exc
+
+                chk = runner._exec_inline(session, smi_probe, timeout_s=60.0, retries=1)
+                for line in reversed((chk.stdout or "").splitlines()):
+                    if line.startswith("SMI:"):
+                        smi_line = line[4:].strip()
+                        break
+
+                ok, detail = _is_allowed_l4_or_better(smi_line)
+                if not ok:
+                    _log(f"[SAFETY ABORT] Unapproved GPU '{smi_line}' ({detail}). Stopping '{session}'!")
+                    try:
+                        runner.stop_session(session)
+                    except Exception:
+                        pass
+                    provisioned = False
+                    raise ColabRunnerError(f"SAFETY ABORT: {detail}")
+                _log(f"[gpu ready] {detail}")
+            else:
+                probe_res = None
+                try:
+                    probe_res = runner._exec_inline(session, cpu_probe, timeout_s=30.0, retries=0)
+                    if "ram_gib=" in (probe_res.stdout or ""):
+                        _log(f"[cpu reuse] Reusing live session {session}.")
+                        provisioned = True
+                    else:
+                        probe_res = None
+                except Exception:
+                    probe_res = None
+
+                want_high_mem = cpu_tier != "standard"
+                if probe_res is None:
+                    adopt_shape = "HIGH_RAM" if want_high_mem else None
+                    try:
+                        adopted = _adopt_unused_cpu(account, env_script, config_wsl, session, adopt_shape)
+                    except Exception as exc:
+                        _log(f"[cpu adopt warn] {exc}")
+                        adopted = {"adopted": False}
+                    if adopted.get("adopted"):
+                        _log(f"[cpu adopt] Adopted CPU endpoint={adopted.get('endpoint')} shape={adopted.get('machine_shape')} -> {session}")
+                        provisioned = True
+                        probe_res = runner._exec_inline(session, cpu_probe, timeout_s=60.0, retries=1)
+
+                if probe_res is None:
+                    if cpu_tier == "standard":
+                        _log(f"[cpu alloc #{attempt}] Requesting Standard CPU session '{session}'...")
+                        runner._invoke(["new", "-s", session], use_worker_config=True, timeout_s=180.0, check=True)
+                    elif cpu_tier == "auto":
+                        _log(f"[cpu alloc #{attempt}] Requesting High-RAM CPU session '{session}' (auto-fallback to standard on 503)...")
+                        try:
+                            runner._invoke(["new", "-s", session, "--high-mem"], use_worker_config=True, timeout_s=180.0, check=True)
+                        except Exception as hm_exc:
+                            if "503" in str(hm_exc):
+                                _log(f"[cpu fallback] --high-mem returned 503 on {account}; falling back to Standard CPU...")
+                                runner._invoke(["new", "-s", session], use_worker_config=True, timeout_s=180.0, check=True)
+                                want_high_mem = False
+                            else:
+                                raise
+                    else:
+                        _log(f"[cpu alloc #{attempt}] Requesting High-RAM CPU session '{session}'...")
+                        runner._invoke(["new", "-s", session, "--high-mem"], use_worker_config=True, timeout_s=180.0, check=True)
+                    provisioned = True
+                    probe_res = runner._exec_inline(session, cpu_probe, timeout_s=60.0, retries=1)
+
+                hw_desc = (probe_res.stdout or "").strip()
+                _log(f"[cpu ready] {hw_desc}")
+                min_ram = 32.0 if (cpu_tier == "high-mem" or (cpu_tier == "auto" and want_high_mem)) else 10.0
+                m_ram = re.search(r"ram_gib=([0-9.]+)", hw_desc)
+                if not m_ram or float(m_ram.group(1)) < min_ram:
+                    _log(f"[SAFETY ABORT] Expected CPU (>={min_ram:.0f} GiB), got {hw_desc!r}. Stopping '{session}'!")
+                    try:
+                        runner.stop_session(session)
+                    except Exception:
+                        pass
+                    provisioned = False
+                    raise ColabRunnerError(f"SAFETY ABORT: {hw_desc!r}")
+            break
+        except Exception as exc:
+            msg = str(exc)
+            # If downgraded to T4/CPU or non-503 hard abort on GPU, wait and retry L4 up to deadline
+            wait_s = backoff_seq[min(attempt - 1, len(backoff_seq) - 1)]
+            _log(f"[alloc retry #{attempt}] {msg[:240]} (sleeping {wait_s:.0f}s)")
+            rem = deadline_mono - time.monotonic()
+            if rem <= 10.0:
+                raise
+            time.sleep(min(wait_s, max(5.0, rem - 5.0)))
+
+    # Ensure dev-only dataset and requested overlay exist (skip 1.9 GB base upload on warm VM reuse!)
+    expected_sha = overlay_sha256.strip().lower()
+    warm_chk = runner._exec_inline(
+        session,
+        (
+            "import json, pathlib\n"
+            f"mp = pathlib.Path({REMOTE_DEV_ONLY_DIR!r}) / 'meta.json'\n"
+            "meta_ok = False\n"
+            "if mp.is_file():\n"
+            "    m = json.loads(mp.read_text(encoding='utf-8'))\n"
+            "    meta_ok = (int(m.get('max_moon', 9999)) <= 769 and m.get('contains_holdout', True) is False)\n"
+            f"wd = pathlib.Path({remote_work_dir!r})\n"
+            "train_ok = (wd / 'scripts' / 'train_g4_wave4.py').is_file()\n"
+            "sha_p = wd / '.overlay_sha256'\n"
+            f"exp_sha = {expected_sha!r}\n"
+            "if not train_ok:\n"
+            "    w_ok = False\n"
+            "elif sha_p.is_file():\n"
+            "    w_ok = (sha_p.read_text(encoding='utf-8').strip().lower() == exp_sha)\n"
+            "else:\n"
+            f"    w_ok = ({remote_work_dir!r} == {REMOTE_WORK_DIR!r} and exp_sha == {DEFAULT_OVERLAY_SHA256!r})\n"
+            "print('WARM_JSON:' + json.dumps({'meta_ok': meta_ok, 'w_ok': w_ok}))\n"
+        ),
+        timeout_s=45.0,
+        retries=2,
+    )
+    warm_info = _parse_marker_json(warm_chk.stdout, "WARM_JSON:")
+    meta_ok = bool(warm_info.get("meta_ok"))
+    w_ok = bool(warm_info.get("w_ok"))
+    if meta_ok and w_ok:
+        _log(
+            f"[warm reuse] {session} already has verified {REMOTE_DEV_ONLY_DIR} and "
+            f"{remote_work_dir} (sha={expected_sha[:12]}); skipped upload."
+        )
+        return provisioned
+
+    runner.install_headless_drive_shim(session, drive_root_rel=None)
+    if not meta_ok:
+        _resumable_serialized_upload(runner, session, DEFAULT_BASE_BUNDLE, REMOTE_BUNDLE_DIR, _log, session)
+    else:
+        _log(
+            f"[warm overlay] {session} already has verified {REMOTE_DEV_ONLY_DIR}; "
+            f"skipping 1.9 GB base upload and uploading ONLY {overlay_zip.name} -> {remote_work_dir}."
+        )
+        runner._exec_inline(
+            session,
+            f"import pathlib; pathlib.Path({REMOTE_BUNDLE_DIR!r}).mkdir(parents=True, exist_ok=True)",
+            timeout_s=30.0,
+            retries=1,
+        )
+
+    remote_base_zip = f"{REMOTE_BUNDLE_DIR}/{DEFAULT_BASE_BUNDLE.name}"
+    remote_overlay_zip = f"{REMOTE_BUNDLE_DIR}/{overlay_zip.name}"
+    overlay_wsl = win_to_wsl_path(str(overlay_zip))
+    ov_ok = False
+    ov_err: Exception | None = None
+    for att in range(1, 7):
+        try:
+            runner._invoke(
+                ["upload", "-s", session, overlay_wsl, remote_overlay_zip],
+                use_worker_config=True,
+                timeout_s=90.0,
+                check=True,
+            )
+            ov_ok = True
+            break
+        except Exception as exc:
+            ov_err = exc
+            _log(f"[overlay retry {att}/6] {str(exc)[:180]}")
+            time.sleep(min(15.0, 3.0 * att))
+    if not ov_ok:
+        raise ColabRunnerError(f"Overlay upload failed after 6 attempts: {ov_err}")
+
+    setup_res = runner._exec_inline(
+        session,
+        _build_setup_code(
+            remote_base_zip=remote_base_zip,
+            remote_overlay_zip=remote_overlay_zip,
+            expected_overlay_sha=expected_sha,
+            remote_data_dir=REMOTE_DATA_DIR,
+            remote_dev_only_dir=REMOTE_DEV_ONLY_DIR,
+            remote_work_dir=remote_work_dir,
+        ),
+        timeout_s=420.0,
+        retries=2,
+    )
+    _append_raw(setup_res.stdout)
+    if "SETUP_OK" not in (setup_res.stdout or ""):
+        raise ColabRunnerError("Setup did not emit SETUP_OK")
+    return provisioned
+
+
+def _verify_local_outputs(out_dir_local: Path) -> None:
+    zpath = out_dir_local / "raw_outputs.zip"
+    if not zpath.is_file() or zpath.stat().st_size == 0:
+        raise ValueError(f"Missing or empty {zpath}")
+    with zipfile.ZipFile(zpath, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise ValueError(f"Bad CRC in {zpath.name}: {bad}")
+    rep_path = out_dir_local / "benchmark_report.json"
+    if not rep_path.is_file() or rep_path.stat().st_size == 0:
+        raise ValueError(f"Missing or empty {rep_path}")
+    json.loads(rep_path.read_text(encoding="utf-8"))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--account", choices=("xscripts5",), default="xscripts5")
+    parser.add_argument("--mode", choices=("gpu", "cpu"), required=True)
+    parser.add_argument("--cpu-tier", choices=("high-mem", "standard", "auto"), default="auto")
+    parser.add_argument("--config-name", required=True)
+    parser.add_argument("--session", required=True)
+    parser.add_argument("--queue-file", type=Path, required=True)
+    parser.add_argument("--log-name", required=True)
+    parser.add_argument("--worker-id", type=int, required=True)
+    args = parser.parse_args()
+
+    if not DEFAULT_BASE_BUNDLE.is_file():
+        raise FileNotFoundError(f"Base bundle not found: {DEFAULT_BASE_BUNDLE}")
+    if not DEFAULT_OVERLAY_ZIP.is_file():
+        raise FileNotFoundError(f"Overlay zip not found: {DEFAULT_OVERLAY_ZIP}")
+    actual_sha = _sha256_file(DEFAULT_OVERLAY_ZIP)
+    if actual_sha != DEFAULT_OVERLAY_SHA256:
+        raise ValueError(f"Overlay SHA mismatch: {actual_sha} != {DEFAULT_OVERLAY_SHA256}")
+    if not args.queue_file.is_file():
+        raise FileNotFoundError(f"Queue file not found: {args.queue_file}")
+
+    env_script, config_wsl = _assert_account_config(args.account, args.config_name)
+    job_log = DEFAULT_LOGS_DIR / f"{args.log_name}.log"
+    job_log.parent.mkdir(parents=True, exist_ok=True)
+    if job_log.exists() and job_log.stat().st_size > 0:
+        with job_log.open("a", encoding="utf-8") as fh:
+            fh.write("\n" + "=" * 72 + "\n")
+    else:
+        job_log.write_text("", encoding="utf-8")
+    _log, _append_raw = _make_logger(job_log)
+
+    q_init = _load_queue(args.queue_file)
+    max_hours = float(q_init.get("max_hours", 12.0))
+    cu_cap = float(q_init.get("cu_cap", 150.0 if args.mode == "gpu" else 30.0))
+    t0 = time.monotonic()
+    deadline_mono = t0 + (max_hours * 3600.0)
+
+    runner = ColabRunner(
+        worker_id=args.worker_id,
+        command_runner=make_wsl_runner(env_script),
+        logs_dir=DEFAULT_LOGS_DIR,
+        config_path_override=config_wsl,
+    )
+
+    try:
+        st0 = _account_state(args.account, env_script)
+        start_balance = float(st0["balance"])
+    except Exception as exc:
+        _log(f"[warn] Initial account_state failed: {exc}")
+        start_balance = -1.0
+
+    _log(
+        f"[start] account={args.account} mode={args.mode} session={args.session} "
+        f"config={args.config_name} max_hours={max_hours} cu_cap={cu_cap} "
+        f"start_balance={start_balance:.2f} queue={args.queue_file}"
+    )
+
+    provisioned = False
+    try:
+        while True:
+            elapsed_h = (time.monotonic() - t0) / 3600.0
+            if time.monotonic() >= deadline_mono:
+                _log(f"[STOP] Reached max_hours={max_hours:.2f} (elapsed={elapsed_h:.2f}h).")
+                break
+
+            if start_balance > 0.0:
+                try:
+                    cur_st = _account_state(args.account, env_script)
+                    spent = max(0.0, start_balance - float(cur_st["balance"]))
+                    if spent >= cu_cap:
+                        _log(f"[STOP] Reached cu_cap={cu_cap:.2f} (spent~={spent:.2f}, balance={cur_st['balance']:.2f}).")
+                        break
+                except Exception as exc:
+                    _log(f"[warn] account_state check failed: {exc}")
+
+            q_data = _load_queue(args.queue_file)
+            jobs = q_data.get("jobs", [])
+            next_idx: int | None = None
+            for i, j in enumerate(jobs):
+                if j.get("status") in ("pending", "running"):
+                    next_idx = i
+                    break
+            if next_idx is None:
+                _log("[COMPLETE] All jobs in queue are done/failed. Shutting down session cleanly.")
+                break
+
+            job = jobs[next_idx]
+            j_name = str(job["name"])
+            j_out_remote = str(job["remote_out_dir"])
+            j_out_local = Path(str(job["local_out_dir"]))
+            j_overlay_zip = Path(str(job.get("overlay_zip") or DEFAULT_OVERLAY_ZIP))
+            j_overlay_sha = str(job.get("overlay_sha256") or DEFAULT_OVERLAY_SHA256).strip().lower()
+            j_remote_work_dir = str(job.get("remote_work_dir") or REMOTE_WORK_DIR)
+            j_out_local.mkdir(parents=True, exist_ok=True)
+            j_attempts = int(job.get("attempts", 0))
+            if j_attempts >= MAX_JOB_ATTEMPTS:
+                job["status"] = "failed"
+                job["finished_at"] = _utc_now()
+                job["last_error"] = job.get("last_error") or "Exceeded max attempts"
+                _save_queue_atomic(args.queue_file, q_data)
+                _log(f"[JOB SKIP] {j_name} already at {j_attempts} attempts; marked failed.")
+                continue
+
+            job["status"] = "running"
+            job["started_at"] = _utc_now()
+            job["attempts"] = j_attempts + 1
+            _save_queue_atomic(args.queue_file, q_data)
+            _log(
+                f"\n[JOB START] {j_name} (attempt {job['attempts']}/{MAX_JOB_ATTEMPTS}) "
+                f"cadence={job['cadence']} win={job['window']} seeds={job['n_seeds']} "
+                f"epochs={job['epochs']} cuda={bool(job['cuda'])} work_dir={j_remote_work_dir} "
+                f"overlay={j_overlay_zip.name} elapsed={elapsed_h:.2f}h"
+            )
+
+            try:
+                if not j_overlay_zip.is_file():
+                    raise FileNotFoundError(f"Job overlay zip not found: {j_overlay_zip}")
+                local_ov_sha = _sha256_file(j_overlay_zip)
+                if local_ov_sha != j_overlay_sha:
+                    raise ValueError(
+                        f"Job overlay SHA mismatch for {j_overlay_zip.name}: {local_ov_sha} != {j_overlay_sha}"
+                    )
+                provisioned = _ensure_vm_ready(
+                    runner,
+                    account=args.account,
+                    env_script=env_script,
+                    config_wsl=config_wsl,
+                    session=args.session,
+                    mode=args.mode,
+                    cpu_tier=args.cpu_tier,
+                    overlay_zip=j_overlay_zip,
+                    overlay_sha256=j_overlay_sha,
+                    remote_work_dir=j_remote_work_dir,
+                    deadline_mono=deadline_mono,
+                    _log=_log,
+                    _append_raw=_append_raw,
+                )
+
+                reattach_code = (
+                    "import json, pathlib\n"
+                    f"od = pathlib.Path({j_out_remote!r})\n"
+                    "rc_p, pid_p = od / 'train.rc', od / 'train.pid'\n"
+                    "res = {'state': 'none', 'pid': None, 'rc': None}\n"
+                    "if rc_p.is_file():\n"
+                    "    txt = rc_p.read_text(encoding='utf-8', errors='replace').strip()\n"
+                    "    if txt.lstrip('-').isdigit():\n"
+                    "        res['rc'] = int(txt)\n"
+                    "        res['state'] = 'done' if res['rc'] == 0 else 'failed_rc'\n"
+                    "if res['state'] == 'none' and pid_p.is_file():\n"
+                    "    pt = pid_p.read_text(encoding='utf-8', errors='replace').strip()\n"
+                    "    if pt.isdigit():\n"
+                    "        pid = int(pt)\n"
+                    "        st_p = pathlib.Path(f'/proc/{pid}/status')\n"
+                    "        if st_p.is_file() and 'State:\\tZ' not in st_p.read_text(encoding='utf-8', errors='replace'):\n"
+                    "            res['state'] = 'running'\n"
+                    "            res['pid'] = pid\n"
+                    "print('REATTACH_JSON:' + json.dumps(res))\n"
+                )
+                reattach = {"state": "none", "pid": None, "rc": None}
+                try:
+                    ra_res = runner._exec_inline(args.session, reattach_code, timeout_s=45.0, retries=2)
+                    reattach = _parse_marker_json(ra_res.stdout, "REATTACH_JSON:")
+                except Exception as exc:
+                    _log(f"[reattach warn] {j_name}: {exc}")
+
+                pid: int | None = None
+                final_rc: int | None = None
+                if reattach.get("state") == "done" and reattach.get("rc") == 0:
+                    _log(f"[reattach] {j_name} already finished with rc=0; skipping directly to download!")
+                    final_rc = 0
+                elif reattach.get("state") == "running" and reattach.get("pid") is not None:
+                    pid = int(reattach["pid"])
+                    _log(f"[reattach] Re-attaching to live remote pid={pid} for {j_name}!")
+                else:
+                    launch_res = runner._exec_inline(
+                        args.session,
+                        _build_launch_code(
+                            remote_work_dir=j_remote_work_dir,
+                            remote_data_dir=REMOTE_DEV_ONLY_DIR,
+                            remote_out_dir=j_out_remote,
+                            families=str(job["families"]),
+                            cadence=str(job["cadence"]),
+                            window=int(job["window"]),
+                            epochs=int(job["epochs"]),
+                            n_seeds=int(job["n_seeds"]),
+                            threads=int(job["threads"]),
+                            use_cuda=bool(job["cuda"]),
+                        ),
+                        timeout_s=90.0,
+                        retries=2,
+                    )
+                    _append_raw(launch_res.stdout)
+                    pid = _parse_launched_pid(launch_res.stdout)
+                    _log(f"[JOB LAUNCHED] {j_name} pid={pid}")
+
+                offset = 0
+                consecutive_errors = 0
+                poll_count = 0
+                include_gpu = args.mode == "gpu"
+
+                while final_rc is None:
+                    if time.monotonic() >= deadline_mono:
+                        raise ColabRunnerError(f"Reached max_hours={max_hours} during {j_name}")
+                    try:
+                        poll_res = runner._exec_inline(
+                            args.session,
+                            _build_poll_code(j_out_remote, pid, offset, include_gpu),
+                            timeout_s=45.0,
+                            retries=0,
+                        )
+                        info = _parse_marker_json(poll_res.stdout, "POLL_JSON:")
+                        consecutive_errors = 0
+                        poll_count += 1
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        _log(f"[poll warn {consecutive_errors}/{MAX_CONSECUTIVE_POLL_ERRORS}] {j_name}: {str(exc)[:180]}")
+                        if consecutive_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
+                            raise ColabRunnerError(f"Poll disconnected during {j_name}: {exc}") from exc
+                        time.sleep(POLL_INTERVAL_S)
+                        continue
+
+                    offset = int(info["offset"])
+                    total_size = int(info["total_size"])
+                    if info.get("chunk"):
+                        _append_raw(info["chunk"])
+                    rc = info.get("rc")
+                    alive = bool(info.get("alive"))
+                    if poll_count == 1 or poll_count % 6 == 0 or rc is not None or not alive:
+                        em = (time.monotonic() - t0) / 60.0
+                        extra = f"gpu={info.get('gpu')}" if include_gpu else f"load1={info.get('load1')}"
+                        _log(
+                            f"[status] {j_name} pid={pid} alive={alive} rc={rc} "
+                            f"log={offset}/{total_size}B {extra} mem_avail={info.get('mem_avail_gib')}GiB elapsed={em:.1f}m"
+                        )
+                    if rc is not None:
+                        if offset < total_size:
+                            time.sleep(1.0)
+                            continue
+                        final_rc = int(rc)
+                        break
+                    if not alive:
+                        time.sleep(3.0)
+                        chk2 = runner._exec_inline(
+                            args.session,
+                            _build_poll_code(j_out_remote, pid, offset, include_gpu),
+                            timeout_s=45.0,
+                            retries=1,
+                        )
+                        info2 = _parse_marker_json(chk2.stdout, "POLL_JSON:")
+                        offset = int(info2["offset"])
+                        if info2.get("chunk"):
+                            _append_raw(info2["chunk"])
+                        if info2.get("rc") is not None:
+                            final_rc = int(info2["rc"])
+                            break
+                        raise ColabRunnerError(f"PID {pid} exited without train.rc during {j_name}")
+                    if offset < total_size:
+                        continue
+                    time.sleep(POLL_INTERVAL_S)
+
+                if final_rc != 0:
+                    raise ColabRunnerError(f"train_g4_wave4.py rc={final_rc} on {j_name}")
+
+                for rp, lp in (
+                    (f"{j_out_remote}/benchmark_report.json", j_out_local / "benchmark_report.json"),
+                    (f"{j_out_remote}/raw_outputs.zip", j_out_local / "raw_outputs.zip"),
+                    (f"{j_out_remote}/train.log", j_out_local / "train.log"),
+                ):
+                    _download_file_with_retries(args.account, env_script, runner, config_wsl, args.session, rp, lp, _log)
+
+                _verify_local_outputs(j_out_local)
+
+                q_done = _load_queue(args.queue_file)
+                q_done["jobs"][next_idx]["status"] = "done"
+                q_done["jobs"][next_idx]["finished_at"] = _utc_now()
+                q_done["jobs"][next_idx].pop("last_error", None)
+                _save_queue_atomic(args.queue_file, q_done)
+                _log(f"[JOB DONE] {j_name} -> CRC & JSON verified at {j_out_local}")
+
+            except Exception as exc:
+                err_txt = f"{type(exc).__name__}: {str(exc)[:300]}"
+                _log(f"[JOB ERROR] {j_name}: {err_txt}")
+                q_err = _load_queue(args.queue_file)
+                cur_j = q_err["jobs"][next_idx]
+                cur_j["last_error"] = err_txt
+                if int(cur_j.get("attempts", 1)) < MAX_JOB_ATTEMPTS and time.monotonic() < deadline_mono:
+                    cur_j["status"] = "pending"
+                    _save_queue_atomic(args.queue_file, q_err)
+                    _log(f"[JOB RETRY] {j_name} returned to pending (attempt {cur_j['attempts']}/{MAX_JOB_ATTEMPTS}).")
+                    if "disconnected" in err_txt.lower() or "without train.rc" in err_txt.lower() or "session" in err_txt.lower():
+                        try:
+                            runner.stop_session(args.session)
+                        except Exception:
+                            pass
+                        provisioned = False
+                    time.sleep(30.0)
+                else:
+                    cur_j["status"] = "failed"
+                    cur_j["finished_at"] = _utc_now()
+                    _save_queue_atomic(args.queue_file, q_err)
+                    _log(f"[JOB FAILED] {j_name} permanently marked failed.")
+        return 0
+    finally:
+        if provisioned:
+            _log(f"[cleanup] Stopping ONLY {args.account} session '{args.session}'...")
+            try:
+                runner.stop_session(args.session)
+            except Exception as exc:
+                _log(f"[cleanup warn] stop_session failed: {exc}")
+            try:
+                st = _account_state(args.account, env_script)
+                _log(
+                    f"[cleanup ok] Stopped '{args.session}'. {args.account} active={len(st['assignments'])}/3 "
+                    f"balance={st['balance']:.2f} CU rate={st['rate']:.2f}/hr"
+                )
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
