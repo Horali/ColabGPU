@@ -40,3 +40,4 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 - [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.
 - [ColabGPU Live Web Dashboard](handoffs/colab-web-dashboard.md) — local web UI for GPU/CPU sessions, progress/ETA, telemetry charts, finished exports, and live logs (branch `feat/colab-dashboard`).
 - [Priority-2 Domain Base Models Queue](handoffs/priority2-domain-models-queue.md) — holds `domain_fin_news_shock_base_v1` (`f3ac75d`) and `domain_forecasting_base_v1` (`bb96088`), both verified, strictly until DataCrunch #2 Round 50 finishes.
+- [DC2 Ultra3 Quota Takeover Watcher](handoffs/dc2-ultra-takeover-watcher.md) — 5-min `freshSession` watcher (`scheduled-task:d93bf547-670b-46bc-b0f8-363ebcf119a6`) to auto-takeover via `opencode_api` DeepSeek 1214 Max if `Ultra3` hits quota before `19:00 WIB`.
