@@ -1,19 +1,22 @@
 Status: active
 Needs user: no
-Updated: 2026-12-20 18:47
+Updated: 2026-12-20 18:54
 Agent: T3 Code, Gemini Neon (xhigh), ColabGPU Operator
-Touches: MLCompetitions
+Touches: MLCompetitions, CrunchDAO
 
 ## Goal and why
-Train Priority-2 reusable domain base models (`domain_fin_news_shock_base_v1` and `domain_forecasting_base_v1`) on `horalixscripts11` `Worker 1` (`--prefer-h100`, `H100 -> G4`) now that `ClipMaker` (`id=14`) and `DataCrunch #2` Round 50 are complete.
+Keep `horalixscripts11` `3/3` busy (`1` Big GPU `G4` Blackwell + `2` High-RAM CPUs), prioritizing DataCrunch #2 Round 51 Wave 4 (`priority=60/65/70`) immediately behind the currently running `id=18` and ahead of `id=19`.
 
 ## Current state
-- **`horalixscripts11` (`main`, `3/3` active, `12.87 CU/hr`, `1,885.5 CU` remaining):**
-  - **Big GPU (`Worker 1`, `PID 47400`, `--prefer-h100`):** Adopted live `G4` (`NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB`, `gpu-g4-s-euw4a3-3ddh5uwust3av`) after `H100` returned `HTTP 400`.
-    - `id=18`: `domain_fin_news_shock_base_v1` (`priority=80`, `~90 CU`, `f3ac75d`) — **`running`**.
-    - `id=19`: `domain_forecasting_base_v1` (`priority=85`, `~150 CU`, `bb96088`) — **`pending`** (next up automatically).
-  - **High-RAM CPU #1 (`dc2_exact_a`, `PID 3704`, silent `pythonw.exe`):** `114/114` chunks uploaded (`SHA-256` verified), starting exact 637m validation (`slot0`, `slot4`, `slot3`).
-  - **High-RAM CPU #2 (`dc2_exact_b`, `PID 39504`, silent `pythonw.exe`):** Uploading bundle for `slot2_neural_tabm_v5`.
+- **`horalixscripts11` (`main`, `3/3` active, `12.87 CU/hr`, `1,884.5 CU` remaining):**
+  - **Big GPU (`Worker 1`, `PID 47400`, `--prefer-h100`):** Live `G4` (`NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB`, `gpu-g4-s-euw4a3-3ddh5uwust3av`).
+    - `id=18`: `domain_fin_news_shock_base_v1` (`priority=80`, `~90 CU`, `f3ac75d`) — **`running`** (do NOT kill live kernel/VM; headless 503 block active).
+    - `id=20`: `dc2_r51_w4a_gpu_fixed` (`priority=60`, `~15 CU`, overlay `6021b8e1...64dae`) — **`pending` (next up automatically)**.
+    - `id=21`: `dc2_r51_w4b_gpu_wf13` (`priority=65`, `~35 CU`, reuses `/content/dc2_data`) — **`pending` (2nd up automatically)**.
+    - `id=19`: `domain_forecasting_base_v1` (`priority=85`, `~150 CU`, `bb96088`) — **`pending` (3rd up)**.
+  - **High-RAM CPU #1 (`dc2_exact_a`, `PID 26712`, silent `pythonw.exe`):** Waiting on upload lock (`slot0`, `slot4`, `slot3`).
+  - **High-RAM CPU #2 (`dc2_exact_b`, `PID 39504`, silent `pythonw.exe`):** Uploading `datacrunch2_top1_gpu3.zip` (`slot2_neural_tabm_v5`).
+  - **Staged next High-RAM CPU job (`priority=70`):** `scripts/run_dc2_r51_w4_cpu.py` (`--check-only` PASS, `dc2_r51_w4c_cpu_lgbm_wf8`) ready to launch silently via WMI `pythonw.exe` on the first CPU slot freed by `dc2_exact_a` or `dc2_exact_b`.
 - **`xscripts5` & `anwar`:** Both stopped (`0/3`, `0.00 CU/hr`) per user rule.
 
 ## Next steps
