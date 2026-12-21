@@ -1,6 +1,6 @@
-Status: active
+Status: blocked
 Needs user: no
-Updated: 2026-12-21 13:07
+Updated: 2026-12-21 13:13
 Agent: T3 Code, Codex, MetaculusBot thread
 Touches: CrunchDAO
 
@@ -11,6 +11,8 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 The old VM disappeared after ISAB-FiLM split 41/48. Eight requests for a replacement L4 timed out. The corrected runner requests G4, A100 High-RAM, then H100. A stubbed allocation test passed all three branches.
 
 The primary GPU queue retains the finished and pending jobs. The interrupted neural job has one recorded training attempt. An allocation failure before training does not count as a training attempt during this recovery.
+
+Worker PID 37448 started at 13:08 WIB. Colab timed out on G4, returned a server error on A100, and rejected H100. The worker retries within the original deadline, about 19:04 WIB.
 
 ## Next steps
 1. Confirm an approved GPU in `logs/x5_overnight_l4.log` and verify `JOB LAUNCHED` for `dc2_r51_w4d_gpu_wf13_416_nn_bce`.
