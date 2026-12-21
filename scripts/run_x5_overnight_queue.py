@@ -1,10 +1,10 @@
-"""Resilient 12-hour continuous overnight queue runner for xscripts5 (L4 GPU or High-RAM CPU).
+"""Resilient 12-hour continuous overnight queue runner for xscripts5.
 
 Design guarantees:
 - Strictly targets --account xscripts5 (never touches main/horalixscripts11 or anwar).
 - Never modifies factory/ core G4/A100/H100 guardrails.
 - Never mounts Google Drive.
-- In --mode gpu: strictly enforces L4 (>= 20,000 MiB) or better; aborts & stops session on T4/CPU.
+- In --mode gpu: requests G4, A100 High-RAM, then H100. Verifies actual hardware.
 - In --mode cpu: strictly enforces High-RAM CPU (>= 32 GiB); adopts unused High-RAM CPU if present.
 - Uploads the 1.9 GB uint8 base dataset + SHA-256-verified Wave 4B overlay ONCE per warm VM.
 - Immediately slices /content/dc2_dev_only (max_moon <= 769, contains_holdout=False).
@@ -35,7 +35,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from factory import DEFAULT_LOGS_DIR
-from factory.colab_runner import ColabRunner, ColabRunnerError, make_wsl_runner, win_to_wsl_path
+from factory.colab_runner import ColabRunner, ColabRunnerError, is_approved_gpu, make_wsl_runner, win_to_wsl_path
 from run_dc2_concurrent_worker import (
     MAX_CONSECUTIVE_POLL_ERRORS,
     POLL_INTERVAL_S,
@@ -50,7 +50,6 @@ from run_dc2_concurrent_worker import (
     _parse_marker_json,
     _resumable_serialized_upload,
 )
-from run_dc2_r51_w4b_l4 import _is_allowed_l4_or_better
 
 DEFAULT_BASE_BUNDLE = Path(
     r"C:\Users\child\.t3\worktrees\CrunchDAO\explore-top1-datacrunch-2aaf51d81067cff3\dist\datacrunch2_top1_gpu3.zip"
@@ -314,6 +313,7 @@ def _ensure_vm_ready(
 
     provisioned = False
     backoff_seq = (60.0, 120.0, 180.0)
+    gpu_options = (("G4",), ("A100", "--high-mem"), ("H100",))
     attempt = 0
 
     while True:
@@ -322,6 +322,7 @@ def _ensure_vm_ready(
         attempt += 1
         try:
             if mode == "gpu":
+                gpu, *gpu_flags = gpu_options[(attempt - 1) % len(gpu_options)]
                 smi_line = ""
                 try:
                     chk = runner._exec_inline(session, smi_probe, timeout_s=60.0, retries=1)
@@ -337,50 +338,50 @@ def _ensure_vm_ready(
 
                 if not provisioned:
                     try:
-                        adopted = _adopt_unused_gpu(account, env_script, config_wsl, session, "L4")
+                        adopted = _adopt_unused_gpu(account, env_script, config_wsl, session, gpu)
                     except Exception as exc:
                         _log(f"[gpu adopt warn] {exc}")
                         adopted = {"adopted": False}
                     if adopted.get("adopted"):
-                        _log(f"[gpu adopt] Adopted existing L4 endpoint={adopted.get('endpoint')} -> {session}")
+                        _log(f"[gpu adopt] Adopted existing {gpu} endpoint={adopted.get('endpoint')} -> {session}")
                         provisioned = True
 
                 if not provisioned:
-                    _log(f"[gpu alloc #{attempt}] Requesting L4 session '{session}'...")
+                    _log(f"[gpu alloc #{attempt}] Requesting {gpu} session '{session}'...")
                     try:
-                        runner._invoke(["new", "-s", session, "--gpu", "L4"], use_worker_config=True, timeout_s=180.0, check=True)
+                        runner._invoke(["new", "-s", session, "--gpu", gpu, *gpu_flags], use_worker_config=True, timeout_s=180.0, check=True)
                         provisioned = True
                     except Exception as new_exc:
                         if "timed out" in str(new_exc).lower():
                             try:
-                                adopted2 = _adopt_unused_gpu(account, env_script, config_wsl, session, "L4")
+                                adopted2 = _adopt_unused_gpu(account, env_script, config_wsl, session, gpu)
                             except Exception as exc2:
                                 _log(f"[gpu post-timeout adopt warn] {exc2}")
                                 adopted2 = {"adopted": False}
                             if adopted2.get("adopted"):
-                                _log(f"[gpu adopt] Recovered timed-out L4 endpoint={adopted2.get('endpoint')} -> {session}")
+                                _log(f"[gpu adopt] Recovered timed-out {gpu} endpoint={adopted2.get('endpoint')} -> {session}")
                                 provisioned = True
                             else:
                                 raise new_exc
                         else:
                             raise new_exc
 
+                smi_line = ""
                 chk = runner._exec_inline(session, smi_probe, timeout_s=60.0, retries=1)
                 for line in reversed((chk.stdout or "").splitlines()):
                     if line.startswith("SMI:"):
                         smi_line = line[4:].strip()
                         break
 
-                ok, detail = _is_allowed_l4_or_better(smi_line)
-                if not ok:
-                    _log(f"[SAFETY ABORT] Unapproved GPU '{smi_line}' ({detail}). Stopping '{session}'!")
+                if not is_approved_gpu(smi_line):
+                    _log(f"[SAFETY ABORT] Unapproved GPU '{smi_line}'. Stopping '{session}'!")
                     try:
                         runner.stop_session(session)
                     except Exception:
                         pass
                     provisioned = False
-                    raise ColabRunnerError(f"SAFETY ABORT: {detail}")
-                _log(f"[gpu ready] {detail}")
+                    raise ColabRunnerError(f"SAFETY ABORT: unapproved GPU {smi_line!r}")
+                _log(f"[gpu ready] {smi_line}")
             else:
                 probe_res = None
                 try:
@@ -442,7 +443,6 @@ def _ensure_vm_ready(
             break
         except Exception as exc:
             msg = str(exc)
-            # If downgraded to T4/CPU or non-503 hard abort on GPU, wait and retry L4 up to deadline
             wait_s = backoff_seq[min(attempt - 1, len(backoff_seq) - 1)]
             _log(f"[alloc retry #{attempt}] {msg[:240]} (sleeping {wait_s:.0f}s)")
             rem = deadline_mono - time.monotonic()

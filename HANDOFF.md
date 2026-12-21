@@ -37,6 +37,7 @@ Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI at
 - Isolated concurrent High-RAM CPU sidecar runner (`.\g4.ps1 run-cpu` / `factory/cpu_runner.py`) runs CPU jobs alongside `G4` using `cpu_worker.json` only and always stops only its own CPU session in `finally`.
 
 ## Active tasks
+- [Round 51 GPU recovery](handoffs/round51-gpu-recovery.md) — recover the interrupted xscripts5 GPU queue and verify the next export.
 - [Wave 4 GPU rollout](../MetaculusBot/handoffs/wave-4-gpu.md) ? jobs 12, 10, 11, 13 and 14 in priority order. Worker 1 adopted A100 High-RAM.
 - [ColabGPU Live Web Dashboard](handoffs/colab-web-dashboard.md) — local web UI for GPU/CPU sessions, progress/ETA, telemetry charts, finished exports, and live logs (branch `feat/colab-dashboard`).
 - [Priority-2 Domain Base Models Queue](handoffs/priority2-domain-models-queue.md) — holds `domain_fin_news_shock_base_v1` (`f3ac75d`) and `domain_forecasting_base_v1` (`bb96088`), both verified, strictly until DataCrunch #2 Round 50 finishes.
