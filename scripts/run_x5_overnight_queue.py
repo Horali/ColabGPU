@@ -204,20 +204,36 @@ def _build_launch_code(
     remote_work_dir: str,
     remote_data_dir: str,
     remote_out_dir: str,
-    families: str,
-    cadence: str,
-    window: int,
-    epochs: int,
-    n_seeds: int,
-    threads: int,
-    use_cuda: bool,
+    families: str = "",
+    cadence: str = "",
+    window: int = 0,
+    epochs: int = 0,
+    n_seeds: int = 1,
+    threads: int = 8,
+    use_cuda: bool = False,
+    custom_cmd: str | None = None,
 ) -> str:
     cuda_env = (
         "export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
         if use_cuda
         else "export CUDA_VISIBLE_DEVICES=''"
     )
-    cuda_flag = "  --cuda \\\n" if use_cuda else ""
+    if custom_cmd:
+        cmd_block = custom_cmd.strip()
+    else:
+        cuda_flag = "  --cuda \\\n" if use_cuda else ""
+        cmd_block = (
+            f"python3 -u scripts/train_g4_wave4.py \\\n"
+            f"  --data-dir {remote_data_dir} \\\n"
+            f"  --out-dir {remote_out_dir} \\\n"
+            f"  --families {families} \\\n"
+            f"  --cadence {cadence} \\\n"
+            f"  --window {window} \\\n"
+            f"{cuda_flag}  --epochs {epochs} \\\n"
+            f"  --n-seeds {n_seeds} \\\n"
+            f"  --threads {threads} \\\n"
+            f"  --resume"
+        )
     return f"""
 import os, pathlib, subprocess
 
@@ -240,16 +256,7 @@ export BLIS_NUM_THREADS={threads}
 export PYTHONUNBUFFERED=1
 cd {remote_work_dir}
 set +e
-python3 -u scripts/train_g4_wave4.py \\
-  --data-dir {remote_data_dir} \\
-  --out-dir {remote_out_dir} \\
-  --families {families} \\
-  --cadence {cadence} \\
-  --window {window} \\
-{cuda_flag}  --epochs {epochs} \\
-  --n-seeds {n_seeds} \\
-  --threads {threads} \\
-  --resume
+{cmd_block}
 rc=$?
 echo "$rc" > {remote_out_dir}/train.rc
 exit "$rc"
@@ -535,7 +542,7 @@ def _ensure_vm_ready(
     return provisioned
 
 
-def _verify_local_outputs(out_dir_local: Path) -> None:
+def _verify_local_outputs(out_dir_local: Path, extra_downloads: list[str] | None = None) -> None:
     zpath = out_dir_local / "raw_outputs.zip"
     if not zpath.is_file() or zpath.stat().st_size == 0:
         raise ValueError(f"Missing or empty {zpath}")
@@ -547,6 +554,12 @@ def _verify_local_outputs(out_dir_local: Path) -> None:
     if not rep_path.is_file() or rep_path.stat().st_size == 0:
         raise ValueError(f"Missing or empty {rep_path}")
     json.loads(rep_path.read_text(encoding="utf-8"))
+    for fname in extra_downloads or []:
+        ep = out_dir_local / fname
+        if not ep.is_file() or ep.stat().st_size == 0:
+            raise ValueError(f"Missing or empty extra download {ep}")
+        if ep.suffix.lower() == ".json":
+            json.loads(ep.read_text(encoding="utf-8"))
 
 
 def main() -> int:
@@ -659,8 +672,8 @@ def main() -> int:
             _save_queue_atomic(args.queue_file, q_data)
             _log(
                 f"\n[JOB START] {j_name} (attempt {job['attempts']}/{MAX_JOB_ATTEMPTS}) "
-                f"cadence={job['cadence']} win={job['window']} seeds={job['n_seeds']} "
-                f"epochs={job['epochs']} cuda={bool(job['cuda'])} work_dir={j_remote_work_dir} "
+                f"cadence={job.get('cadence', 'custom')} win={job.get('window', 0)} seeds={job.get('n_seeds', 0)} "
+                f"epochs={job.get('epochs', 0)} cuda={bool(job.get('cuda', False))} work_dir={j_remote_work_dir} "
                 f"overlay={j_overlay_zip.name} elapsed={elapsed_h:.2f}h"
             )
 
@@ -730,13 +743,14 @@ def main() -> int:
                             remote_work_dir=j_remote_work_dir,
                             remote_data_dir=REMOTE_DEV_ONLY_DIR,
                             remote_out_dir=j_out_remote,
-                            families=str(job["families"]),
-                            cadence=str(job["cadence"]),
-                            window=int(job["window"]),
-                            epochs=int(job["epochs"]),
-                            n_seeds=int(job["n_seeds"]),
-                            threads=int(job["threads"]),
-                            use_cuda=bool(job["cuda"]),
+                            families=str(job.get("families", "")),
+                            cadence=str(job.get("cadence", "")),
+                            window=int(job.get("window", 0)),
+                            epochs=int(job.get("epochs", 0)),
+                            n_seeds=int(job.get("n_seeds", 1)),
+                            threads=int(job.get("threads", 8)),
+                            use_cuda=bool(job.get("cuda", False)),
+                            custom_cmd=job.get("custom_cmd"),
                         ),
                         timeout_s=90.0,
                         retries=2,
@@ -811,16 +825,18 @@ def main() -> int:
                     time.sleep(POLL_INTERVAL_S)
 
                 if final_rc != 0:
-                    raise ColabRunnerError(f"train_g4_wave4.py rc={final_rc} on {j_name}")
+                    raise ColabRunnerError(f"job command rc={final_rc} on {j_name}")
 
-                for rp, lp in (
+                extra_dls = [str(x) for x in (job.get("extra_downloads") or []) if str(x).strip()]
+                dl_pairs = [
                     (f"{j_out_remote}/benchmark_report.json", j_out_local / "benchmark_report.json"),
                     (f"{j_out_remote}/raw_outputs.zip", j_out_local / "raw_outputs.zip"),
                     (f"{j_out_remote}/train.log", j_out_local / "train.log"),
-                ):
+                ] + [(f"{j_out_remote}/{fn}", j_out_local / fn) for fn in extra_dls]
+                for rp, lp in dl_pairs:
                     _download_file_with_retries(args.account, env_script, runner, config_wsl, args.session, rp, lp, _log)
 
-                _verify_local_outputs(j_out_local)
+                _verify_local_outputs(j_out_local, extra_downloads=extra_dls)
 
                 q_done = _load_queue(args.queue_file)
                 q_done["jobs"][next_idx]["status"] = "done"
