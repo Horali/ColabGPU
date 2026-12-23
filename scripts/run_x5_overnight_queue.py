@@ -4,7 +4,8 @@ Design guarantees:
 - Strictly targets --account xscripts5 (never touches main/horalixscripts11 or anwar).
 - Never modifies factory/ core G4/A100/H100 guardrails.
 - Never mounts Google Drive.
-- In --mode gpu: requests G4, A100 High-RAM, A100, then H100. Verifies actual hardware.
+- In --mode gpu: supports --gpu-tier l4 (L4 >= 20,000 MiB, never T4/CPU; saves CU)
+  or --gpu-tier g4 (G4, A100 High-RAM, A100, then H100). Jobs can override via gpu_tier.
 - In --mode cpu: strictly enforces High-RAM CPU (>= 32 GiB); adopts unused High-RAM CPU if present.
 - Uploads the 1.9 GB uint8 base dataset + SHA-256-verified Wave 4B overlay ONCE per warm VM.
 - Immediately slices /content/dc2_dev_only (max_moon <= 769, contains_holdout=False).
@@ -278,6 +279,24 @@ print(f"LAUNCHED pid={{proc.pid}}", flush=True)
 """
 
 
+def _is_allowed_l4_or_better(gpu_line: str) -> tuple[bool, str]:
+    low = (gpu_line or "").strip().lower()
+    if not low or "no_gpu" in low:
+        return False, "no CUDA GPU detected"
+    if "t4" in low:
+        return False, "T4 is forbidden"
+    m_mem = re.search(r"(\d+)\s*mib", low)
+    if not m_mem:
+        return False, f"could not parse VRAM MiB from {gpu_line!r}"
+    mem_mib = int(m_mem.group(1))
+    if mem_mib < 20000:
+        return False, f"VRAM {mem_mib} MiB < 20000 MiB floor"
+    ok_tokens = ("nvidia l4", "rtx pro 6000", "blackwell", "a100", "h100", "h200")
+    if re.search(r"\bl4\b", low) or any(tok in low for tok in ok_tokens):
+        return True, f"{gpu_line.strip()} ({mem_mib} MiB)"
+    return False, f"unapproved GPU {gpu_line!r}"
+
+
 def _ensure_vm_ready(
     runner: ColabRunner,
     *,
@@ -286,6 +305,7 @@ def _ensure_vm_ready(
     config_wsl: str,
     session: str,
     mode: str,
+    gpu_tier: str = "g4",
     cpu_tier: str = "high-mem",
     overlay_zip: Path,
     overlay_sha256: str,
@@ -313,7 +333,11 @@ def _ensure_vm_ready(
 
     provisioned = False
     backoff_seq = (60.0, 120.0, 180.0)
-    gpu_options = (("G4",), ("A100", "--high-mem"), ("A100",), ("H100",))
+    gpu_options = (
+        (("L4",),)
+        if gpu_tier == "l4"
+        else (("G4",), ("A100", "--high-mem"), ("A100",), ("H100",))
+    )
     attempt = 0
 
     while True:
@@ -373,15 +397,19 @@ def _ensure_vm_ready(
                         smi_line = line[4:].strip()
                         break
 
-                if not is_approved_gpu(smi_line):
-                    _log(f"[SAFETY ABORT] Unapproved GPU '{smi_line}'. Stopping '{session}'!")
+                if gpu_tier == "l4":
+                    gpu_ok, gpu_detail = _is_allowed_l4_or_better(smi_line)
+                else:
+                    gpu_ok, gpu_detail = is_approved_gpu(smi_line), smi_line
+                if not gpu_ok:
+                    _log(f"[SAFETY ABORT] Unapproved GPU '{smi_line}' ({gpu_detail}). Stopping '{session}'!")
                     try:
                         runner.stop_session(session)
                     except Exception:
                         pass
                     provisioned = False
-                    raise ColabRunnerError(f"SAFETY ABORT: unapproved GPU {smi_line!r}")
-                _log(f"[gpu ready] {smi_line}")
+                    raise ColabRunnerError(f"SAFETY ABORT: unapproved GPU {smi_line!r} ({gpu_detail})")
+                _log(f"[gpu ready] {gpu_detail}")
             else:
                 probe_res = None
                 try:
@@ -566,6 +594,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--account", choices=("xscripts5",), default="xscripts5")
     parser.add_argument("--mode", choices=("gpu", "cpu"), required=True)
+    parser.add_argument("--gpu-tier", choices=("l4", "g4"), default="g4")
     parser.add_argument("--cpu-tier", choices=("high-mem", "standard", "auto"), default="auto")
     parser.add_argument("--config-name", required=True)
     parser.add_argument("--session", required=True)
@@ -685,6 +714,9 @@ def main() -> int:
                     raise ValueError(
                         f"Job overlay SHA mismatch for {j_overlay_zip.name}: {local_ov_sha} != {j_overlay_sha}"
                     )
+                job_gpu_tier = str(job.get("gpu_tier") or args.gpu_tier).strip().lower()
+                if job_gpu_tier not in ("l4", "g4"):
+                    raise ValueError(f"Invalid gpu_tier {job_gpu_tier!r} on {j_name}")
                 provisioned = _ensure_vm_ready(
                     runner,
                     account=args.account,
@@ -692,6 +724,7 @@ def main() -> int:
                     config_wsl=config_wsl,
                     session=args.session,
                     mode=args.mode,
+                    gpu_tier=job_gpu_tier,
                     cpu_tier=args.cpu_tier,
                     overlay_zip=j_overlay_zip,
                     overlay_sha256=j_overlay_sha,
