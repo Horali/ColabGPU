@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-24 00:41
+Updated: 2026-12-24 02:42
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -23,7 +23,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 ## Next steps
 1. Let each queue finish; the worker then stops its VM. The lead said not to keep a VM alive for Dot. Dot is paused by its usage limit until about 2026-12-24 15:15 WIB, so expect no new Wave 4 packages before then.
 2. Verify each finished job and reply to its `reply_thread` with the results.
-3. Run `scripts/watch_colab_logs.sh` in the background to wake on the next event.
+3. The background watch (`scripts/watch_colab_logs.sh`) reached its 2 h limit at `02:40` on Dec 24 and is off. When active, read the worker logs by hand: `fair_resgated` should start at about `05:00`; before `19:30`, move `dc2_r51_w4d_cpu_wf52_260_lgbm` to a new CPU worker if it still waits.
 
 ## Open problems
 The lost VM's checkpoints have no verified local copy. The Wave 4E parity script called `train()` without `loop_moon` and `embargo`. The saved Wave 4E CatBoost and XGBoost benchmark files are complete.
