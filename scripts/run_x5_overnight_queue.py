@@ -1,7 +1,7 @@
-"""Resilient 12-hour continuous overnight queue runner for xscripts5.
+"""Resilient continuous queue runner for the xscripts5 and anwar Colab accounts.
 
 Design guarantees:
-- Strictly targets --account xscripts5 (never touches main/horalixscripts11 or anwar).
+- Uses only the account in --account (xscripts5 or anwar; never main/horalixscripts11).
 - Never modifies factory/ core G4/A100/H100 guardrails.
 - Never mounts Google Drive.
 - In --mode gpu: supports --gpu-tier l4 (L4 >= 20,000 MiB, never T4/CPU; saves CU)
@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
+import inspect
 import json
 import re
 import sys
@@ -37,6 +38,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from factory import DEFAULT_LOGS_DIR
 from factory.colab_runner import ColabRunner, ColabRunnerError, is_approved_gpu, make_wsl_runner, win_to_wsl_path
+import dev_panel_pack
+import run_dc2_concurrent_worker as worker_lib
 from run_dc2_concurrent_worker import (
     MAX_CONSECUTIVE_POLL_ERRORS,
     POLL_INTERVAL_S,
@@ -516,7 +519,21 @@ def _ensure_vm_ready(
 
     runner.install_headless_drive_shim(session, drive_root_rel=None)
     if not meta_ok:
-        _resumable_serialized_upload(runner, session, DEFAULT_BASE_BUNDLE, REMOTE_BUNDLE_DIR, _log, session)
+        # 419 MB lossless DEV-only pack instead of the 1.9 GB bundle; 4 MiB parts survive a slow uplink.
+        pack = dev_panel_pack.build(DEFAULT_BASE_BUNDLE)
+        worker_lib.RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024
+        _resumable_serialized_upload(runner, session, pack, REMOTE_BUNDLE_DIR, _log, session)
+        dec = runner._exec_inline(
+            session,
+            "from __future__ import annotations\n"
+            + inspect.getsource(dev_panel_pack.decode)
+            + f"\ndecode({f'{REMOTE_BUNDLE_DIR}/{pack.name}'!r}, {REMOTE_DEV_ONLY_DIR!r})\n",
+            timeout_s=420.0,
+            retries=1,
+        )
+        _append_raw(dec.stdout)
+        if "DEV_PANEL_OK" not in (dec.stdout or ""):
+            raise ColabRunnerError("DEV panel decode did not emit DEV_PANEL_OK")
     else:
         _log(
             f"[warm overlay] {session} already has verified {REMOTE_DEV_ONLY_DIR}; "
@@ -592,7 +609,7 @@ def _verify_local_outputs(out_dir_local: Path, extra_downloads: list[str] | None
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--account", choices=("xscripts5",), default="xscripts5")
+    parser.add_argument("--account", choices=("xscripts5", "anwar"), default="xscripts5")
     parser.add_argument("--mode", choices=("gpu", "cpu"), required=True)
     parser.add_argument("--gpu-tier", choices=("l4", "g4"), default="g4")
     parser.add_argument("--cpu-tier", choices=("high-mem", "standard", "auto"), default="auto")
