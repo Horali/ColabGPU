@@ -332,7 +332,7 @@ def _ensure_vm_ready(
     )
 
     provisioned = False
-    backoff_seq = (60.0, 120.0, 180.0)
+    backoff_seq = (30.0, 45.0, 60.0) if gpu_tier == "l4" and mode == "gpu" else (60.0, 120.0, 180.0)
     gpu_options = (
         (("L4",),)
         if gpu_tier == "l4"

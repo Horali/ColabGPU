@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 17:20
+Updated: 2026-12-23 17:40
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -16,7 +16,7 @@ The primary GPU queue retains the finished and pending jobs (`4` remaining, in t
 
 Both CPU queues (`cpu1`: `2` remaining, `cpu2`: `2` remaining) are paused (`0` CPU sessions running, `0.00 CU/hr`, `508.17 CU` left) so `L4` gets clean upload bandwidth first. Their failed upload attempts were reset (`cpu1` `attempts: 1`, `cpu2` `attempts: 2`) and the stale `logs/.upload_slot.lock` was removed.
 
-Only the `ColabGPU-X5-GPU` task (`--gpu-tier l4`) runs. It restarted at `17:13` with Wave 5 first and retries `L4`. Every `L4` request since `16:48` timed out.
+Only the `ColabGPU-X5-GPU` task (`--gpu-tier l4`) runs. It restarted at `17:38` with Wave 5 first and retries `L4` with 30-60 s waits. Every `L4` request since `16:48` failed (timeout or HTTP 503). The Colab web page on the same account also said "No backend with GPU available" at `17:38`, so this is a Colab shortage, not a CLI fault.
 
 Wave 5 (`dc2_r51_w5_gpu_neural_eb`, no holdout data) came from the DataCrunch lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. Send the result there. Report parity (`gpu_parity_report.json` `all_pass`, `[parity] rc=` in `train.log`) separately from the benchmark, because a parity failure does not fail the job.
 
