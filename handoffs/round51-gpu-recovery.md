@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 18:10
+Updated: 2026-12-23 18:16
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -14,6 +14,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`. Without a success, `ColabGPU-X5-GPU` stays stopped.
 - **CPU queues** (`cpu1`: `2`, `cpu2`: `2` jobs) are paused until the `L4` upload finishes. Then run them on `anwar`.
 - Wave 5 came from the DataCrunch lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. Send the result there. Report parity (`gpu_parity_report.json` `all_pass`, `[parity] rc=` in `train.log`) separately from the benchmark, because a parity failure does not fail the job.
+- **Wave 6 pilots** (`r50_fixed5` CPU, `r51_neural_native` L4 directly after Wave 5, `xgb_fulltail_c4_s42` CPU) are NOT queued. The package needs a mount that survives the VM, and Drive mounts are forbidden. I asked the lead for a checkpoint export/import mode; wait for the new ZIP. Never fake the mount.
 - `dc2_r51_w4e_gpu_eb_leaf_cb_xgb` has verified local outputs and is left untouched.
 
 ## Next steps
