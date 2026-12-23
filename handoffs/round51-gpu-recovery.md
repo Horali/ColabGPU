@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 19:45
+Updated: 2026-12-23 19:46
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -10,7 +10,7 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 ## Current state
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
-- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (started `19:26`), `dc2_r51_w4c_gpu_wf8_416_trees`.
+- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (started `19:26`), `dc2_r51_w6_neural_native_pilot_tf32fix`, `dc2_r51_w4c_gpu_wf8_416_trees`.
 - **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` (done, sent to the lead), `..._confirm` (started `19:35`, imports the early tar), `dc2_r51_w6_xgb_c4_s42_pilot`, two `w4d_cpu_*` jobs.
 - **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
 - **`ColabGPU-X5-GPU` task:** started `19:43` on a `T4` that the user connected on `xscripts5`, log `logs/x5_overnight_l4.log`: `dc2_r51_w4b_gpu_wf13_trees` (`gpu_tier` `t4`, 2 threads). The user allowed the T4 on Dec 23. Only jobs with `gpu_tier` `t4` accept one; the default stays `L4`. While this task runs, the L4 probe skips.
@@ -18,10 +18,10 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - **Wave 5 benchmark is done** and in `outputs/dc2_r51_w5_gpu_neural_eb`; results sent at `19:24` to the lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. **Do not send or write Wave 5 scores for moons after 513 where Dot can read them** (lead's rule: a registered comparison is still open and may use early months only). Report parity apart from the benchmark, because a parity failure does not fail the job.
 - **Wave 6** uses `dc2_r51_w6_portable.zip` (`28309bc8...`), only the three pilots, not the grid. The worker copies `checkpoints.tar` and its hash to `outputs/<job>/checkpoint/` and keeps the old pair until the new one verifies. Return report, ZIP, `train.log`, tar hash, minutes, peak RAM (`[peak]` in `train.log`) and CU. If RAM nears 10 GiB, stop before the next unit and tell the lead.
 - `dc2_r51_w4e_gpu_eb_leaf_cb_xgb` has verified local outputs and is left untouched.
-- **Neural pilot is on hold** (`blocked` in the L4 queue). Wave 5 parity failed on the L4: CUDA differs from NumPy by `1.1e-3` to `1.6e-3` (tol `2e-5`), CPU torch by `~1e-6`. Cause confirmed by `dc2_r51_tf32_parity_probe`: TF32 stays on after `train()`. With the same weights and TF32 off, all four models differ by less than `1.5e-6`. The JSON was sent to the lead at `19:27`. Record Wave 5 as "parity failed, TF32 cause found, fix not yet verified". Tolerance stays `2e-5`. The CPU jobs stay on ZIP `28309bc8`. Wait for the lead's new ZIP, SHA and command (Dot builds it, a second worker verifies it). Its study ID differs, so do not mix checkpoints. The lead accepts TF32 in `w4d_gpu_wf13_416_nn_bce` as research scores, not release evidence.
+- **Neural pilot:** `dc2_r51_w6_neural_native_pilot_tf32fix` replaces the old job (`superseded`). ZIP `dc2_r51_w6_l4_provenance_candidate.zip` (`ff4afb23...`), L4 only, new study ID `6cfb0b23...`, no checkpoint import. It has one attempt only (`attempts` 3 of 4): if its parity check fails, send the report to the lead and do not retry. If it fails before launch (network), queue it again by hand. Wave 5 parity failed on the L4: CUDA differs from NumPy by `1.1e-3` to `1.6e-3` (tol `2e-5`), CPU torch by `~1e-6`. Cause confirmed by `dc2_r51_tf32_parity_probe`: TF32 stays on after `train()`. With the same weights and TF32 off, all four models differ by less than `1.5e-6`. The JSON was sent to the lead at `19:27`. Record Wave 5 as "parity failed, TF32 cause found, fix not yet verified". Tolerance stays `2e-5`. The CPU jobs stay on ZIP `28309bc8`. The lead accepts TF32 in `w4d_gpu_wf13_416_nn_bce` as research scores, not release evidence.
 
 ## Next steps
-1. When the lead sends the ZIP with the TF32 fix, check its SHA, then set the neural pilot to `pending`.
+1. More DataCrunch jobs will come from the lead (Dot's `outputs\r51_w4_colab\`, at least 12 hours). Add them before a queue ends, because a finished queue stops its VM and loses the DEV panel (slow upload).
 2. Verify each finished job and reply to its `reply_thread` with the results.
 3. Run `scripts/watch_colab_logs.sh` in the background to wake on the next event.
 
