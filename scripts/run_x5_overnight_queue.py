@@ -607,6 +607,84 @@ def _verify_local_outputs(out_dir_local: Path, extra_downloads: list[str] | None
             json.loads(ep.read_text(encoding="utf-8"))
 
 
+CKPT_NAMES = ("checkpoints.tar", "checkpoints.tar.sha256")
+
+
+def _verified_ckpt_sha(folder: Path) -> str | None:
+    """SHA-256 of a local checkpoint pair, or None when the pair is missing or does not match."""
+    tar, pin = (folder / n for n in CKPT_NAMES)
+    if not tar.is_file() or not pin.is_file():
+        return None
+    want = (pin.read_text(encoding="ascii", errors="replace").split() or [""])[0].lower()
+    return want if len(want) == 64 and _sha256_file(tar) == want else None
+
+
+def _push_checkpoint(runner: ColabRunner, session: str, job: dict[str, Any], _log) -> None:
+    """Give a new attempt the last verified PC copy (own copy first, then import_from)."""
+    remote = str(job["checkpoint_import_dir"])
+    runner._exec_inline(
+        session,
+        f"import pathlib, shutil; p = pathlib.Path({remote!r}); shutil.rmtree(p, ignore_errors=True); p.mkdir(parents=True)",
+        timeout_s=45.0, retries=2,
+    )
+    folders = [Path(str(job["local_out_dir"])) / "checkpoint"]
+    if job.get("checkpoint_import_from"):
+        folders.append(Path(str(job["checkpoint_import_from"])))
+    for folder in folders:
+        sha = _verified_ckpt_sha(folder)
+        if sha is None:
+            continue
+        for name in CKPT_NAMES:
+            for att in range(1, 7):
+                try:
+                    runner._invoke(
+                        ["upload", "-s", session, win_to_wsl_path(str(folder / name)), f"{remote}/{name}"],
+                        use_worker_config=True, timeout_s=300.0, check=True,
+                    )
+                    break
+                except Exception as exc:
+                    _log(f"[ckpt upload retry {att}/6] {name}: {str(exc)[:140]}")
+                    if att == 6:
+                        raise
+                    time.sleep(5.0 * att)
+        _log(f"[ckpt import] Sent verified checkpoint sha={sha} from {folder}")
+        return
+    if job.get("checkpoint_import_from"):
+        raise ColabRunnerError(f"No verified checkpoint to import for {job['name']}")
+
+
+def _pull_checkpoint(runner: ColabRunner, session: str, job: dict[str, Any], _log) -> str | None:
+    """Copy a new remote checkpoint pair to the PC; replace the old pair only after the hash matches."""
+    remote = str(job["checkpoint_export"])
+    keep = Path(str(job["local_out_dir"])) / "checkpoint"
+    res = runner._exec_inline(
+        session,
+        f"import json, pathlib; p = pathlib.Path({remote!r}) / {CKPT_NAMES[1]!r}; "
+        "print('CKPT_JSON:' + json.dumps({'pin': p.read_text() if p.is_file() else ''}))",
+        timeout_s=45.0, retries=0,
+    )
+    pin = (_parse_marker_json(res.stdout, "CKPT_JSON:").get("pin") or "").split()
+    have = _verified_ckpt_sha(keep)
+    if not pin or pin[0].lower() == have:
+        return have
+    new = keep.parent / "checkpoint_new"
+    new.mkdir(parents=True, exist_ok=True)
+    for name in CKPT_NAMES:
+        (new / name).unlink(missing_ok=True)
+        runner._invoke(
+            ["download", "-s", session, f"{remote}/{name}", win_to_wsl_path(str(new / name))],
+            use_worker_config=True, timeout_s=360.0, check=True,
+        )
+    sha = _verified_ckpt_sha(new)
+    if sha is None:
+        raise ColabRunnerError("checkpoint pair does not match yet; kept the old copy")
+    keep.mkdir(parents=True, exist_ok=True)
+    for name in CKPT_NAMES:
+        (new / name).replace(keep / name)
+    _log(f"[ckpt ok] {job['name']} sha={sha} ({(keep / CKPT_NAMES[0]).stat().st_size:,} bytes) verified on the PC")
+    return sha
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--account", choices=("xscripts5", "anwar"), default="xscripts5")
@@ -704,6 +782,12 @@ def main() -> int:
             j_remote_work_dir = str(job.get("remote_work_dir") or REMOTE_WORK_DIR)
             j_out_local.mkdir(parents=True, exist_ok=True)
             j_attempts = int(job.get("attempts", 0))
+            needs = job.get("needs_done")
+            if needs and not any(x["name"] == needs and x.get("status") == "done" for x in jobs):
+                job["status"], job["last_error"] = "failed", f"Prerequisite {needs} is not done"
+                _save_queue_atomic(args.queue_file, q_data)
+                _log(f"[JOB SKIP] {j_name}: prerequisite {needs} is not done; marked failed.")
+                continue
             if j_attempts >= MAX_JOB_ATTEMPTS:
                 job["status"] = "failed"
                 job["finished_at"] = _utc_now()
@@ -787,6 +871,8 @@ def main() -> int:
                     pid = int(reattach["pid"])
                     _log(f"[reattach] Re-attaching to live remote pid={pid} for {j_name}!")
                 else:
+                    if job.get("checkpoint_import_dir"):
+                        _push_checkpoint(runner, args.session, job, _log)
                     launch_res = runner._exec_inline(
                         args.session,
                         _build_launch_code(
@@ -872,6 +958,11 @@ def main() -> int:
                         raise ColabRunnerError(f"PID {pid} exited without train.rc during {j_name}")
                     if offset < total_size:
                         continue
+                    if job.get("checkpoint_export") and poll_count % 4 == 0:
+                        try:
+                            _pull_checkpoint(runner, args.session, job, _log)
+                        except Exception as exc:
+                            _log(f"[ckpt warn] {j_name}: {str(exc)[:180]}")
                     time.sleep(POLL_INTERVAL_S)
 
                 if final_rc != 0:
@@ -887,6 +978,17 @@ def main() -> int:
                     _download_file_with_retries(args.account, env_script, runner, config_wsl, args.session, rp, lp, _log)
 
                 _verify_local_outputs(j_out_local, extra_downloads=extra_dls)
+                if job.get("checkpoint_export"):
+                    for att in range(1, 6):
+                        try:
+                            if _pull_checkpoint(runner, args.session, job, _log) is None:
+                                raise ColabRunnerError("no final checkpoint pair")
+                            break
+                        except Exception as exc:
+                            _log(f"[ckpt final retry {att}/5] {str(exc)[:180]}")
+                            if att == 5:
+                                raise
+                            time.sleep(15.0)
 
                 q_done = _load_queue(args.queue_file)
                 q_done["jobs"][next_idx]["status"] = "done"

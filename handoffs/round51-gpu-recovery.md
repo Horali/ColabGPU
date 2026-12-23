@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 18:16
+Updated: 2026-12-23 18:58
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -10,17 +10,18 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 ## Current state
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
-- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w5_gpu_neural_eb`, `dc2_r51_w4d_gpu_wf13_416_nn_bce`, `dc2_r51_w4b_gpu_wf13_trees`, `dc2_r51_w4c_gpu_wf8_416_trees`. At `18:08` it uploaded the data.
+- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w5_gpu_neural_eb` (launched `18:56`), `dc2_r51_w6_neural_native_pilot`, `dc2_r51_w4d_gpu_wf13_416_nn_bce`, `dc2_r51_w4b_gpu_wf13_trees`, `dc2_r51_w4c_gpu_wf8_416_trees`.
+- **`ColabGPU-Anwar-CPU1` task:** started `18:51`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early`, `..._confirm` (needs early done, imports its tar), `dc2_r51_w6_xgb_c4_s42_pilot`, two `w4d_cpu_*` jobs.
+- **`ColabGPU-Anwar-CPU2` task:** registered, NOT started (`dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`). Start it after CPU1 logs `JOB LAUNCHED`, so that two uploads do not share the slow uplink.
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`. Without a success, `ColabGPU-X5-GPU` stays stopped.
-- **CPU queues** (`cpu1`: `2`, `cpu2`: `2` jobs) are paused until the `L4` upload finishes. Then run them on `anwar`.
 - Wave 5 came from the DataCrunch lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. Send the result there. Report parity (`gpu_parity_report.json` `all_pass`, `[parity] rc=` in `train.log`) separately from the benchmark, because a parity failure does not fail the job.
-- **Wave 6 pilots** (`r50_fixed5` CPU, `r51_neural_native` L4 directly after Wave 5, `xgb_fulltail_c4_s42` CPU) are NOT queued. The package needs a mount that survives the VM, and Drive mounts are forbidden. I asked the lead for a checkpoint export/import mode; wait for the new ZIP. Never fake the mount. Agreed order: do not hold the L4 (start `w4d_gpu_wf13_416_nn_bce` if the ZIP is late); `r50_fixed5` goes before the four `w4d_cpu_*` jobs, but start a `w4d_cpu_*` job if a CPU runtime is free first; Standard CPU only.
+- **Wave 6** uses `dc2_r51_w6_portable.zip` (`28309bc8...`), only the three pilots, not the grid. The worker copies `checkpoints.tar` and its hash to `outputs/<job>/checkpoint/` and keeps the old pair until the new one verifies. Return report, ZIP, `train.log`, tar hash, minutes, peak RAM (`[peak]` in `train.log`) and CU. If RAM nears 10 GiB, stop before the next unit and tell the lead.
 - `dc2_r51_w4e_gpu_eb_leaf_cb_xgb` has verified local outputs and is left untouched.
 
 ## Next steps
-1. Verify `JOB LAUNCHED` for Wave 5 in `logs/anwar_l4.log`.
-2. Start the CPU queues on `anwar`.
-3. Verify the Wave 5 outputs and reply to the lead. Then verify the neural job and the two tree jobs.
+1. Start `ColabGPU-Anwar-CPU2` after CPU1 launches its first job.
+2. Verify each finished job and reply to its `reply_thread` with the results.
+3. Run `scripts/watch_colab_logs.sh` in the background to wake on the next event.
 
 ## Open problems
 The lost VM's checkpoints have no verified local copy. The Wave 4E parity script called `train()` without `loop_moon` and `embargo`. The saved Wave 4E CatBoost and XGBoost benchmark files are complete.
