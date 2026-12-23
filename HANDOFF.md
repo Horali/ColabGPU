@@ -1,7 +1,13 @@
 # HANDOFF: ColabGPU
 
-Goal: headless 24/7 Google Colab GPU training factory (`G4`/`A100`/`H100` ONLY) via `google-colab-cli` in WSL2 `Ubuntu`, plus legacy SSH bridge (`colab.ps1`).
+Goal: headless 24/7 Google Colab GPU training factory (`L4` on `xscripts5` by default; `G4`/`A100` only when a job needs it) via `google-colab-cli` in WSL2 `Ubuntu`, plus legacy SSH bridge (`colab.ps1`).
 Rules: private repo `Horali/ColabGPU` (`main`), Conventional Commits, zero AI attribution, stage files by name, never commit secrets/queues/models/logs.
+
+## Colab manager (2026-12-23)
+- T3 thread `b90c0d34-3caf-45e3-a841-c8582a4138b0` manages all Colab work. Other threads send jobs there, not to "metaculus bot".
+- The manager queues the job, checks the run, verifies the outputs, and replies to the thread that sent it (`reply_thread` in the queue JSON).
+- A request needs: job name, code ZIP path and SHA-256, data, exact commands, expected outputs, run time, priority, and the reason if it needs `G4`.
+- Only the manager edits `queue/*.json` or starts Colab sessions.
 
 ## State (2026-12-19 19:28 WIB, ALL 7 JOBS DONE — IDLE, 0.00 CU/hr)
 - **Live runtime:** None (`Active assignments: 0`, `0.00 CU/hr`, `2,107.79 CU` remaining, `139.10 CU` logged). `Worker 1` (`PID 35480`) auto-stopped the `G4` VM at `18:09 WIB` (`idle_300s`).

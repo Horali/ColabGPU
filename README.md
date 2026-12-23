@@ -37,7 +37,8 @@ wsl -d Ubuntu -- bash /mnt/c/Users/child/PROJECTS/ColabGPU/wsl/install_colab_cli
 ```
 
 ### Hard Guards
-- **GPU Guard:** Immediately runs `colab stop` and aborts if Colab allocates `L4`, `T4`, or CPU. Only `G4` (`RTX PRO 6000 Blackwell`), `A100`, or `H100` are allowed.
+- **GPU Guard (`g4.ps1` factory only):** Immediately runs `colab stop` and aborts if Colab allocates `L4`, `T4`, or CPU. Only `G4` (`RTX PRO 6000 Blackwell`), `A100`, or `H100` are allowed on this path.
+- **Default GPU is `L4` on `xscripts5`:** Use `scripts/run_x5_overnight_queue.py --gpu-tier l4`. Use `G4` only for a job that truly needs it (`"gpu_tier": "g4"` on the job).
 - **Zero Drive Mount:** Notebooks calling `google.colab.drive.mount` get a local `/content/drive/MyDrive` stub and pull/push via `colab upload` / `colab download`, never touching Google Drive (`mlbb-bbai-lab`).
 - **Zero Idle Burn:** Workers auto-stop VMs after `5` minutes of an empty queue or as soon as estimated CU reaches `--cu-cap` (`1700`).
 
