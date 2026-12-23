@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 16:48
+Updated: 2026-12-23 16:52
 Agent: T3 Code, Gemini Helium (High), ColabGPU thread
 Touches: CrunchDAO
 
@@ -14,9 +14,9 @@ On Dec 23, `G4` timed out, `A100 --high-mem` returned HTTP 50x, `A100` timed out
 
 The primary GPU queue retains the finished and pending jobs (`3` remaining: `dc2_r51_w4d_gpu_wf13_416_nn_bce`, `dc2_r51_w4b_gpu_wf13_trees`, `dc2_r51_w4c_gpu_wf8_416_trees`). `dc2_r51_w4e_gpu_eb_leaf_cb_xgb` has verified local outputs (`raw_outputs.zip` CRC OK, `27` entries, valid `benchmark_report.json`) and is left untouched.
 
-Both CPU queues (`cpu1`: `2` remaining, `cpu2`: `2` remaining) stopped earlier at `cu_cap=15.00` because the GPU worker spent `~16.9 CU` on the shared `xscripts5` balance (`508.18 CU` left). All three queue JSONs now use `max_hours=24.0` and `cu_cap=400.0` (keeps `~108 CU` reserve). Note: `cpu1` (`PID 33200`) hit slow/failing chunk uploads to the US-region CPU VM (`part0000`/`part0003`).
+Both CPU queues (`cpu1`: `2` remaining, `cpu2`: `2` remaining) are paused (`0` CPU sessions running, `0.00 CU/hr`, `508.17 CU` left) so `L4` gets clean upload bandwidth first. Their failed upload attempts were reset (`cpu1` `attempts: 1`, `cpu2` `attempts: 2`) and the stale `logs/.upload_slot.lock` was removed.
 
-Three detached Windows Scheduled Tasks run: `ColabGPU-X5-GPU` (`--gpu-tier l4`), `ColabGPU-X5-CPU1` (`PID 33200`), and `ColabGPU-X5-CPU2` (`PID 37376`).
+Only `ColabGPU-X5-GPU` (`PID 23812`, `--gpu-tier l4`) is running right now, retrying `L4` (`alloc #1` timed out at `16:50`, `alloc #2` started at `16:51`).
 
 ## Next steps
 1. Confirm an approved GPU in `logs/x5_overnight_l4.log` and verify `JOB LAUNCHED` for `dc2_r51_w4d_gpu_wf13_416_nn_bce`.
