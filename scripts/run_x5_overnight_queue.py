@@ -6,6 +6,7 @@ Design guarantees:
 - Never mounts Google Drive.
 - In --mode gpu: supports --gpu-tier l4 (L4 >= 20,000 MiB, never T4/CPU; saves CU)
   or --gpu-tier g4 (G4, A100 High-RAM, A100, then H100). Jobs can override via gpu_tier.
+  A job may set gpu_tier "t4" (T4 or L4) only when the user allowed a T4 for it.
 - In --mode cpu: strictly enforces High-RAM CPU (>= 32 GiB); adopts unused High-RAM CPU if present.
 - Uploads the 1.9 GB uint8 base dataset + SHA-256-verified Wave 4B overlay ONCE per warm VM.
 - Immediately slices /content/dc2_dev_only (max_moon <= 769, contains_holdout=False).
@@ -282,10 +283,12 @@ print(f"LAUNCHED pid={{proc.pid}}", flush=True)
 """
 
 
-def _is_allowed_l4_or_better(gpu_line: str) -> tuple[bool, str]:
+def _is_allowed_l4_or_better(gpu_line: str, *, allow_t4: bool = False) -> tuple[bool, str]:
     low = (gpu_line or "").strip().lower()
     if not low or "no_gpu" in low:
         return False, "no CUDA GPU detected"
+    if allow_t4 and re.search(r"\btesla t4\b", low):
+        return True, f"{gpu_line.strip()} (T4 allowed for this job)"
     if "t4" in low:
         return False, "T4 is forbidden"
     m_mem = re.search(r"(\d+)\s*mib", low)
@@ -335,9 +338,11 @@ def _ensure_vm_ready(
     )
 
     provisioned = False
-    backoff_seq = (30.0, 45.0, 60.0) if gpu_tier == "l4" and mode == "gpu" else (60.0, 120.0, 180.0)
+    backoff_seq = (30.0, 45.0, 60.0) if gpu_tier in ("l4", "t4") and mode == "gpu" else (60.0, 120.0, 180.0)
     gpu_options = (
-        (("L4",),)
+        (("T4",),)
+        if gpu_tier == "t4"
+        else (("L4",),)
         if gpu_tier == "l4"
         else (("G4",), ("A100", "--high-mem"), ("A100",), ("H100",))
     )
@@ -400,8 +405,8 @@ def _ensure_vm_ready(
                         smi_line = line[4:].strip()
                         break
 
-                if gpu_tier == "l4":
-                    gpu_ok, gpu_detail = _is_allowed_l4_or_better(smi_line)
+                if gpu_tier in ("l4", "t4"):
+                    gpu_ok, gpu_detail = _is_allowed_l4_or_better(smi_line, allow_t4=gpu_tier == "t4")
                 else:
                     gpu_ok, gpu_detail = is_approved_gpu(smi_line), smi_line
                 if not gpu_ok:
@@ -816,7 +821,7 @@ def main() -> int:
                         f"Job overlay SHA mismatch for {j_overlay_zip.name}: {local_ov_sha} != {j_overlay_sha}"
                     )
                 job_gpu_tier = str(job.get("gpu_tier") or args.gpu_tier).strip().lower()
-                if job_gpu_tier not in ("l4", "g4"):
+                if job_gpu_tier not in ("t4", "l4", "g4"):
                     raise ValueError(f"Invalid gpu_tier {job_gpu_tier!r} on {j_name}")
                 provisioned = _ensure_vm_ready(
                     runner,
