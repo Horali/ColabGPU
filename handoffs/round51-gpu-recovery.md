@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-24 02:42
+Updated: 2026-12-24 05:05
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -13,7 +13,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (done `22:55`, verified, sent to the lead), `dc2_r51_w6_neural_native_pilot_tf32fix` (done `23:01`, parity PASS, sent to the lead), `dc2_r51_w4c_gpu_wf8_416_trees` (launched `23:02`), then `dc2_r51_fair_resgated` (new, L4 only, ZIP `f44df87a...`; if its first `[split]` line shows more than 3 h in total, tell the lead before it continues; its scores must not go to Dot).
 - **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the lead stopped the C4 grid on CPU; keep its checkpoint, a T4 lane may come later), `dc2_r51_w4d_cpu_wf13_260_lgbm` (in setup `20:25`), `dc2_r51_w4d_cpu_fixed_260_lgbm`.
 - **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. The worker stops at 24 h (about `19:30` on Dec 24), so move the second job to another worker before then if the first one still runs. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
-- **`ColabGPU-X5-GPU` task:** runs on a `T4` on `xscripts5`. The first T4 VM was lost at `23:43` with 30 of 98 splits, 5 s after I requested an extra L4 there (probable cause); a new T4 came at `23:50` and the job started again from zero at `00:39` on Dec 24, log `logs/x5_overnight_l4.log`: `dc2_r51_w4b_gpu_wf13_trees` (`gpu_tier` `t4`, 2 threads). The user allowed the T4 on Dec 23. Only jobs with `gpu_tier` `t4` accept one; the default stays `L4`. While this task runs, the L4 probe skips.
+- **`ColabGPU-X5-GPU` task:** stopped by the manager at `05:01` on Dec 24, VM off. `xscripts5` lost its T4 two times after almost exactly 4 h (`19:43` to `23:43`, `23:50` to `03:52`). `dc2_r51_w4b_gpu_wf13_trees` saves only complete families (`--resume`), and CatBoost alone needs more than 4 h on a T4, so it could not finish. It now waits in `queue/anwar_l4_queue.json` after `dc2_r51_fair_resgated`. Only jobs with `gpu_tier` `t4` accept a T4; the default stays `L4`. The hourly L4 probe is active again.
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`.
 - **Wave 5 benchmark is done** and in `outputs/dc2_r51_w5_gpu_neural_eb`; results sent at `19:24` to the lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. **Do not send or write Wave 5 scores for moons after 513 where Dot can read them** (lead's rule: a registered comparison is still open and may use early months only). Report parity apart from the benchmark, because a parity failure does not fail the job.
 - **Wave 6** uses `dc2_r51_w6_portable.zip` (`28309bc8...`), only the three pilots, not the grid. The worker copies `checkpoints.tar` and its hash to `outputs/<job>/checkpoint/` and keeps the old pair until the new one verifies. Return report, ZIP, `train.log`, tar hash, minutes, peak RAM (`[peak]` in `train.log`) and CU. If RAM nears 10 GiB, stop before the next unit and tell the lead.
@@ -29,7 +29,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 The lost VM's checkpoints have no verified local copy. The Wave 4E parity script called `train()` without `loop_moon` and `embargo`. The saved Wave 4E CatBoost and XGBoost benchmark files are complete.
 
 ## Decisions and lessons
-**Never request another GPU on an account while a GPU job runs there.** On Dec 23 Colab refused it on both accounts, and the running T4 on `xscripts5` was lost during the tries. The L4 probe must keep its skip rule.
+**Never request another GPU on an account while a GPU job runs there.** On Dec 23 Colab refused it on both accounts. The T4 loss at `23:43` was first blamed on those tries, but the second T4 was also lost after 4 h without any request, so a 4 h limit is the more likely cause. **On an `xscripts5` T4, run only jobs that finish in about 3 h after the upload,** or that export checkpoints.
 
 Keep the existing queue deadline and deduct prior compute use from its cap. The legacy session name `x5_l4_overnight` identifies the worker and does not select a GPU.
 
