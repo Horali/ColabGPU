@@ -4,7 +4,7 @@ Design guarantees:
 - Strictly targets --account xscripts5 (never touches main/horalixscripts11 or anwar).
 - Never modifies factory/ core G4/A100/H100 guardrails.
 - Never mounts Google Drive.
-- In --mode gpu: requests G4, A100 High-RAM, then H100. Verifies actual hardware.
+- In --mode gpu: requests G4, A100 High-RAM, A100, then H100. Verifies actual hardware.
 - In --mode cpu: strictly enforces High-RAM CPU (>= 32 GiB); adopts unused High-RAM CPU if present.
 - Uploads the 1.9 GB uint8 base dataset + SHA-256-verified Wave 4B overlay ONCE per warm VM.
 - Immediately slices /content/dc2_dev_only (max_moon <= 769, contains_holdout=False).
@@ -313,7 +313,7 @@ def _ensure_vm_ready(
 
     provisioned = False
     backoff_seq = (60.0, 120.0, 180.0)
-    gpu_options = (("G4",), ("A100", "--high-mem"), ("H100",))
+    gpu_options = (("G4",), ("A100", "--high-mem"), ("A100",), ("H100",))
     attempt = 0
 
     while True:
