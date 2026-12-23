@@ -3,7 +3,7 @@
 cd "$(dirname "$0")/.." || exit 1
 L4=logs/anwar_l4.log; C1=logs/anwar_cpu1.log; C2=logs/anwar_cpu2.log; P=logs/x5_l4_probe.log; X=logs/x5_overnight_l4.log
 declare -A N; for f in $L4 $C1 $C2 $P $X; do N[$f]=$(cat "$f" 2>/dev/null | wc -l); done
-E='JOB LAUNCHED|JOB ERROR|JOB DONE|JOB FAILED|JOB SKIP|SAFETY ABORT|\[STOP\]|\[COMPLETE\]|GOT L4|Stopped the unused|ckpt final retry 5|mem_avail=[012]\.[0-9]'
+E='JOB LAUNCHED|JOB ERROR|JOB DONE|JOB FAILED|JOB SKIP|SAFETY ABORT|\[STOP\]|\[COMPLETE\]|GOT L4|\[split\] |Stopped the unused|ckpt final retry 5|mem_avail=[012]\.[0-9]'
 i=0
 while true; do
   hit=0
