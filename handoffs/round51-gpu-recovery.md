@@ -11,8 +11,8 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
 - **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (started `19:26`), `dc2_r51_w4b_gpu_wf13_trees`, `dc2_r51_w4c_gpu_wf8_416_trees`.
-- **`ColabGPU-Anwar-CPU1` task:** started `18:51`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early`, `..._confirm` (needs early done, imports its tar), `dc2_r51_w6_xgb_c4_s42_pilot`, two `w4d_cpu_*` jobs.
-- **`ColabGPU-Anwar-CPU2` task:** registered, NOT started (`dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`). Start it after CPU1 logs `JOB LAUNCHED`, so that two uploads do not share the slow uplink.
+- **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early`, `..._confirm` (needs early done, imports its tar), `dc2_r51_w6_xgb_c4_s42_pilot`, two `w4d_cpu_*` jobs.
+- **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`. Without a success, `ColabGPU-X5-GPU` stays stopped.
 - **Wave 5 benchmark is done** and in `outputs/dc2_r51_w5_gpu_neural_eb`; results sent at `19:24` to the lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. Head minus slow IC on moons 514..769 (HAC4 SE): RealMLP `+0.0050` (`0.0015`), TabM `-0.0012` (`0.0011`). Report parity apart from the benchmark, because a parity failure does not fail the job.
 - **Wave 6** uses `dc2_r51_w6_portable.zip` (`28309bc8...`), only the three pilots, not the grid. The worker copies `checkpoints.tar` and its hash to `outputs/<job>/checkpoint/` and keeps the old pair until the new one verifies. Return report, ZIP, `train.log`, tar hash, minutes, peak RAM (`[peak]` in `train.log`) and CU. If RAM nears 10 GiB, stop before the next unit and tell the lead.
@@ -20,7 +20,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - **Neural pilot is on hold** (`blocked` in the L4 queue). Wave 5 parity failed on the L4: CUDA differs from NumPy by `1.1e-3` to `1.6e-3` (tol `2e-5`), CPU torch by `~1e-6`. Cause confirmed by `dc2_r51_tf32_parity_probe`: TF32 stays on after `train()`. With the same weights and TF32 off, all four models differ by less than `1.5e-6`. The JSON was sent to the lead at `19:27`. Record Wave 5 as "parity failed, TF32 cause found, fix not yet verified". Tolerance stays `2e-5`. The CPU jobs stay on ZIP `28309bc8`. Wait for the lead's new ZIP.
 
 ## Next steps
-1. Start `ColabGPU-Anwar-CPU2` after CPU1 launches its first job.
+1. When the lead sends the ZIP with the TF32 fix, check its SHA, then set the neural pilot to `pending`.
 2. Verify each finished job and reply to its `reply_thread` with the results.
 3. Run `scripts/watch_colab_logs.sh` in the background to wake on the next event.
 
