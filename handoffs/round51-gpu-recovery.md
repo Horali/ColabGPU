@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 18:58
+Updated: 2026-12-23 19:05
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -17,6 +17,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - Wave 5 came from the DataCrunch lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. Send the result there. Report parity (`gpu_parity_report.json` `all_pass`, `[parity] rc=` in `train.log`) separately from the benchmark, because a parity failure does not fail the job.
 - **Wave 6** uses `dc2_r51_w6_portable.zip` (`28309bc8...`), only the three pilots, not the grid. The worker copies `checkpoints.tar` and its hash to `outputs/<job>/checkpoint/` and keeps the old pair until the new one verifies. Return report, ZIP, `train.log`, tar hash, minutes, peak RAM (`[peak]` in `train.log`) and CU. If RAM nears 10 GiB, stop before the next unit and tell the lead.
 - `dc2_r51_w4e_gpu_eb_leaf_cb_xgb` has verified local outputs and is left untouched.
+- **Neural pilot is on hold** (`blocked` in the L4 queue). Wave 5 parity failed on the L4: CUDA differs from NumPy by `1.1e-3` to `1.6e-3` (tol `2e-5`), CPU torch by `~1e-6`. Likely cause, not confirmed: TF32 stays on after `train()`. Wait for the lead's new ZIP.
 
 ## Next steps
 1. Start `ColabGPU-Anwar-CPU2` after CPU1 launches its first job.
