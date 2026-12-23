@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 20:58
+Updated: 2026-12-23 22:58
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -10,9 +10,9 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 ## Current state
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
-- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (started `19:26`), `dc2_r51_w6_neural_native_pilot_tf32fix`, `dc2_r51_w4c_gpu_wf8_416_trees`.
+- **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (done `22:55`, verified, sent to the lead), `dc2_r51_w6_neural_native_pilot_tf32fix` (in setup `22:55`), `dc2_r51_w4c_gpu_wf8_416_trees`.
 - **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the lead stopped the C4 grid on CPU; keep its checkpoint, a T4 lane may come later), `dc2_r51_w4d_cpu_wf13_260_lgbm` (in setup `20:25`), `dc2_r51_w4d_cpu_fixed_260_lgbm`.
-- **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
+- **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. The worker stops at 24 h (about `19:30` on Dec 24), so move the second job to another worker before then if the first one still runs. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
 - **`ColabGPU-X5-GPU` task:** launched its job at `20:57` on a `T4` that the user connected on `xscripts5`, log `logs/x5_overnight_l4.log`: `dc2_r51_w4b_gpu_wf13_trees` (`gpu_tier` `t4`, 2 threads). The user allowed the T4 on Dec 23. Only jobs with `gpu_tier` `t4` accept one; the default stays `L4`. While this task runs, the L4 probe skips.
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`.
 - **Wave 5 benchmark is done** and in `outputs/dc2_r51_w5_gpu_neural_eb`; results sent at `19:24` to the lead thread `mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf`. **Do not send or write Wave 5 scores for moons after 513 where Dot can read them** (lead's rule: a registered comparison is still open and may use early months only). Report parity apart from the benchmark, because a parity failure does not fail the job.
