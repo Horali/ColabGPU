@@ -68,6 +68,7 @@ REMOTE_DATA_DIR = "/content/dc2_data"
 REMOTE_DEV_ONLY_DIR = "/content/dc2_dev_only"
 REMOTE_WORK_DIR = "/content/dc2_w4b"
 MAX_JOB_ATTEMPTS = 4
+MAX_SETUP_ERRORS = 5
 
 
 def _utc_now() -> str:
@@ -812,6 +813,7 @@ def main() -> int:
                 f"overlay={j_overlay_zip.name} elapsed={elapsed_h:.2f}h"
             )
 
+            launch_tried = False
             try:
                 if not j_overlay_zip.is_file():
                     raise FileNotFoundError(f"Job overlay zip not found: {j_overlay_zip}")
@@ -869,6 +871,7 @@ def main() -> int:
 
                 pid: int | None = None
                 final_rc: int | None = None
+                launch_tried = reattach.get("state") != "none"
                 if reattach.get("state") == "done" and reattach.get("rc") == 0:
                     _log(f"[reattach] {j_name} already finished with rc=0; skipping directly to download!")
                     final_rc = 0
@@ -878,6 +881,7 @@ def main() -> int:
                 else:
                     if job.get("checkpoint_import_dir"):
                         _push_checkpoint(runner, args.session, job, _log)
+                    launch_tried = True
                     launch_res = runner._exec_inline(
                         args.session,
                         _build_launch_code(
@@ -1008,6 +1012,12 @@ def main() -> int:
                 q_err = _load_queue(args.queue_file)
                 cur_j = q_err["jobs"][next_idx]
                 cur_j["last_error"] = err_txt
+                # A setup error (for example a network timeout) must not use up a training attempt.
+                setup_errors = int(cur_j.get("setup_errors", 0))
+                if not launch_tried and setup_errors < MAX_SETUP_ERRORS:
+                    cur_j["setup_errors"] = setup_errors + 1
+                    cur_j["attempts"] = max(0, int(cur_j.get("attempts", 1)) - 1)
+                    _log(f"[setup error] {j_name} did not launch ({setup_errors + 1}/{MAX_SETUP_ERRORS}); attempt not counted.")
                 if int(cur_j.get("attempts", 1)) < MAX_JOB_ATTEMPTS and time.monotonic() < deadline_mono:
                     cur_j["status"] = "pending"
                     _save_queue_atomic(args.queue_file, q_err)
