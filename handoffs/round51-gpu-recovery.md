@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-23 20:25
+Updated: 2026-12-23 20:27
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -11,7 +11,7 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
 - **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the adopted `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Order: `dc2_r51_w4d_gpu_wf13_416_nn_bce` (started `19:26`), `dc2_r51_w6_neural_native_pilot_tf32fix`, `dc2_r51_w4c_gpu_wf8_416_trees`.
-- **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the full XGB grid is not practical on CPU), `dc2_r51_w4d_cpu_wf13_260_lgbm` (in setup `20:25`), `dc2_r51_w4d_cpu_fixed_260_lgbm`.
+- **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the lead stopped the C4 grid on CPU; keep its checkpoint, a T4 lane may come later), `dc2_r51_w4d_cpu_wf13_260_lgbm` (in setup `20:25`), `dc2_r51_w4d_cpu_fixed_260_lgbm`.
 - **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
 - **`ColabGPU-X5-GPU` task:** started `19:43` on a `T4` that the user connected on `xscripts5`, log `logs/x5_overnight_l4.log`: `dc2_r51_w4b_gpu_wf13_trees` (`gpu_tier` `t4`, 2 threads). The user allowed the T4 on Dec 23. Only jobs with `gpu_tier` `t4` accept one; the default stays `L4`. While this task runs, the L4 probe skips.
 - **`ColabGPU-X5-L4-Probe` task:** tries one `L4` on `xscripts5` each hour (`scripts/x5_l4_hourly_probe.py`, log `logs/x5_l4_probe.log`). On success it moves the later half of the waiting jobs there and starts `ColabGPU-X5-GPU`.
@@ -21,7 +21,7 @@ On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahule
 - **Neural pilot:** `dc2_r51_w6_neural_native_pilot_tf32fix` replaces the old job (`superseded`). ZIP `dc2_r51_w6_l4_provenance_candidate.zip` (`ff4afb23...`), L4 only, new study ID `6cfb0b23...`, no checkpoint import. It has one attempt only (`attempts` 3 of 4): if its parity check fails, send the report to the lead and do not retry. If it fails before launch (network), queue it again by hand. Wave 5 parity failed on the L4: CUDA differs from NumPy by `1.1e-3` to `1.6e-3` (tol `2e-5`), CPU torch by `~1e-6`. Cause confirmed by `dc2_r51_tf32_parity_probe`: TF32 stays on after `train()`. With the same weights and TF32 off, all four models differ by less than `1.5e-6`. The JSON was sent to the lead at `19:27`. Record Wave 5 as "parity failed, TF32 cause found, fix not yet verified". Tolerance stays `2e-5`. The CPU jobs stay on ZIP `28309bc8`. The lead accepts TF32 in `w4d_gpu_wf13_416_nn_bce` as research scores, not release evidence.
 
 ## Next steps
-1. More DataCrunch jobs will come from the lead (Dot's `outputs\r51_w4_colab\`, at least 12 hours). Add them before a queue ends, because a finished queue stops its VM and loses the DEV panel (slow upload).
+1. Let each queue finish; the worker then stops its VM. The lead said not to keep a VM alive for Dot. Dot is paused by its usage limit until about 2026-12-24 15:15 WIB, so expect no new Wave 4 packages before then.
 2. Verify each finished job and reply to its `reply_thread` with the results.
 3. Run `scripts/watch_colab_logs.sh` in the background to wake on the next event.
 
