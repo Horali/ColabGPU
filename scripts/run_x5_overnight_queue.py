@@ -736,18 +736,47 @@ def _pull_checkpoint(runner: ColabRunner, session: str, job: dict[str, Any], _lo
         return have
     new = keep.parent / "checkpoint_new"
     new.mkdir(parents=True, exist_ok=True)
-    for name in CKPT_NAMES:
-        (new / name).unlink(missing_ok=True)
-        runner._invoke(
-            ["download", "-s", session, f"{remote}/{name}", win_to_wsl_path(str(new / name))],
-            use_worker_config=True, timeout_s=360.0, check=True,
-        )
+    # One download must end in 360 s, so the tar comes in 12 MiB parts. Good parts survive a retry.
+    want = pin[0].lower()
+    res = runner._exec_inline(
+        session,
+        "import hashlib, json, pathlib, shutil\n"
+        f"r = pathlib.Path({remote!r}); d = pathlib.Path('/content/ckpt_parts') / {want!r}\n"
+        "if not (d / 'ok.json').is_file():\n"
+        "    shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True); hs = []\n"
+        "    with (r / 'checkpoints.tar').open('rb') as f:\n"
+        "        while b := f.read(12 * 1024 * 1024):\n"
+        "            (d / f'p{len(hs):04d}').write_bytes(b); hs.append(hashlib.sha256(b).hexdigest())\n"
+        "    (d / 'ok.json').write_text(json.dumps(hs))\n"
+        "print('PARTS_JSON:' + json.dumps({'h': json.loads((d / 'ok.json').read_text())}))\n",
+        timeout_s=120.0, retries=1,
+    )
+    hashes = _parse_marker_json(res.stdout, "PARTS_JSON:")["h"]
+    for i, part_sha in enumerate(hashes):
+        lp = new / f"{want[:12]}.p{i:04d}"
+        for att in range(1, 6):
+            if lp.is_file() and _sha256_file(lp) == part_sha:
+                break
+            try:
+                runner._invoke(
+                    ["download", "-s", session, f"/content/ckpt_parts/{want}/p{i:04d}", win_to_wsl_path(str(lp))],
+                    use_worker_config=True, timeout_s=360.0, check=True,
+                )
+            except Exception as exc:
+                _log(f"[ckpt part retry {att}/5] {i + 1}/{len(hashes)}: {str(exc)[:120]}")
+                time.sleep(5.0)
+    with (new / CKPT_NAMES[0]).open("wb") as fh:
+        for i in range(len(hashes)):
+            fh.write((new / f"{want[:12]}.p{i:04d}").read_bytes())
+    (new / CKPT_NAMES[1]).write_text(f"{want}  {CKPT_NAMES[0]}\n", encoding="ascii")
     sha = _verified_ckpt_sha(new)
     if sha is None:
         raise ColabRunnerError("checkpoint pair does not match yet; kept the old copy")
     keep.mkdir(parents=True, exist_ok=True)
     for name in CKPT_NAMES:
         (new / name).replace(keep / name)
+    for old in new.glob("*.p[0-9]*"):
+        old.unlink()
     _log(f"[ckpt ok] {job['name']} sha={sha} ({(keep / CKPT_NAMES[0]).stat().st_size:,} bytes) verified on the PC")
     return sha
 
