@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-24 09:40
+Updated: 2026-12-24 10:10
 Agent: T3 Code, Claude Opus 5.6, thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -11,7 +11,7 @@ Resume the Round 51 GPU jobs on xscripts5 after Google Colab lost the original V
 On Dec 23 Queen Hora moved all current jobs to the `anwar` account (`anwarsahuleka`, Colab Pro, `251` CU) because `xscripts5` got no `L4` (Colab: "No backend with GPU available"). `L4` stays the default; use `G4` only when a job needs it.
 
 - **`ColabGPU-Anwar-L4` task:** runs `queue/anwar_l4_queue.json` on the `L4` (`2.73 CU/hr`, `cu_cap=200`), log `logs/anwar_l4.log`. Done, verified and sent to the lead: `dc2_r51_w4d_gpu_wf13_416_nn_bce`, `dc2_r51_w6_neural_native_pilot_tf32fix`, `dc2_r51_w4c_gpu_wf8_416_trees` (`05:07`), `dc2_r51_fair_resgated` (`05:17`; its scores must not go to Dot). `dc2_r51_w4b_gpu_wf13_trees` (`09:07` on Dec 24). Running since `09:07`: `dc2_r51_w4d_l4_wf52_416_lgbm_dro`, the last job there; its GPU is free for a side job.
-- **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the lead stopped the C4 grid on CPU; keep its checkpoint, a T4 lane may come later), `dc2_r51_w4d_cpu_wf13_260_lgbm` (in setup `20:25`), `dc2_r51_w4d_cpu_fixed_260_lgbm`.
+- **`ColabGPU-Anwar-CPU1` task:** launched `r50_fixed5_early` at `19:26`, Standard CPU, `queue/anwar_cpu1_queue.json`: `dc2_r51_w6_r50_fixed5_early` and `..._confirm` (both done and sent; checkpoint import works), `dc2_r51_w6_xgb_c4_s42_pilot` (done and sent; 34 min for 1 of 160 units, so the lead stopped the C4 grid on CPU; keep its checkpoint, a T4 lane may come later), `dc2_r51_w4d_cpu_wf13_260_lgbm` (done and sent, IC 0.044315), `dc2_r51_w4d_cpu_fixed_260_lgbm` (runs since `10:05` Dec 24).
 - **`ColabGPU-Anwar-CPU2` task:** started `19:27`, Standard CPU, `queue/anwar_cpu2_queue.json`: `dc2_r51_w4d_cpu_wf52_416_lgbm`, `..._wf52_260_lgbm`. The worker stops at 24 h (about `19:30` on Dec 24), so move the second job to another worker before then if the first one still runs. Start a new CPU worker only after the other uploads end, because they share the slow uplink.
 - **CPU2 time limit:** `dc2_r51_w4d_cpu_wf52_416_lgbm` finished `lgbm_fulltail_fast_v7` (OOF pair copied to its local `partial` folder), but `lgbm_fulltail_dro_v7` needs about 18 h with 2 threads, until about `23:30` on Dec 24, and the worker stops the VM at `19:27`. Backup: `dc2_r51_w4d_l4_wf52_416_lgbm_dro` (same settings, 8 threads) is queued on the `anwar` L4 after `dc2_r51_w4b_gpu_wf13_trees`. When it is done, stop CPU2 and send the two parts to the lead.
 - **`ColabGPU-X5-GPU` task (`xscripts5` L4):** **`xscripts5` machines stop after 4 h** (two T4s and the L4, lost at `09:25` on Dec 24), so give it only jobs that end in about 3 h after the 45 min upload. Since `09:29` the worker asks for a new L4. Queue: `dc2_r51_w4d_l4_wf52_260_lgbm_fast`, `..._dro` (the lost `wf52_260` job, one job per family), `dc2_r51_oldnn_wf13_w104`, `domain_news_l4`. While this task runs, the L4 probe skips.
