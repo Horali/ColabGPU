@@ -88,6 +88,7 @@ def batch2():
 
 
 RESTORE = "440652fb749e0e8df0d94dfdbe5052cc400b3f976311b3196584d78ad2f5cb72"
+XCK = "44e4d5a73f122fba2769680ed76a216ccd2f0b6d6b278aec9e043a992825a75e"
 PARITY = "79ac8ccb0f81bf29e789f4f81604f609a1146394b89b0fe42f8ab19197a43573"
 QSCALE = "80b9e4f6038a9d8e60d539f9aa145d6a66a11b53ea69de744cecf27e1dab56af"
 RESTORE_IN = {"premodel.json": "a257095a63112cf841080c7af95c1cf00823a1e60f0d51284bd4a56de5c68f0a",
@@ -113,8 +114,22 @@ def restore_bundle():
     return str(out), hashlib.sha256(out.read_bytes()).hexdigest()
 
 
+def x_import_bundle():
+    """The fixed X code ZIP plus the model ZIP from the PC copy, for the restore check in request.md."""
+    out = R / "outputs" / "_w4_cpu" / "fixed_x_import_with_state.zip"
+    with tarfile.open(R / "outputs/dc2_r51_w4_fixed_x_f0_cpu/checkpoint/checkpoints.tar") as t:
+        state = t.extractfile("result/cpu_checkpoint.zip").read()
+    code = (SRC / r"fixed_x_f0_cpu_p1\fixed_x_F0_cpu_v1.zip").read_bytes()
+    assert hashlib.sha256(state).hexdigest() == XCK and hashlib.sha256(code).hexdigest() == XC
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for name, blob in (("fixed_x_F0_cpu_v1.zip", code), ("cpu_checkpoint.zip", state)):
+            z.writestr(zipfile.ZipInfo(name, (2026, 12, 24, 0, 0, 0)), blob)
+    return str(out), hashlib.sha256(out.read_bytes()).hexdigest()
+
+
 def batch3():
     w = "/content/code_dc2_r51_w4_trial10_restore"
+    wx = "/content/code_dc2_r51_w4_fixed_x_f0_cpu_import"
     return [("anwar_cpu2", "dc2_r51_w4_trial10_restore", *restore_bundle(), JOBS[-1][4], "900s", 2,
              f"$V -B {w}/restore_ea695010.zip --sha256 {RESTORE} --saved-manifest {w}/saved/model/manifest.json --data {D} --out $R",
              {"no_panel": True, "attempts": 3,
@@ -131,7 +146,10 @@ def batch3():
              {"no_panel": True, "attempts": 3,
               "pre": "export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2\ncat /proc/loadavg; free -m\n"
               + unpack("/content/w4zip/declared364_parallel_parity.zip", PARITY, "parity364_code")
-              + f"\necho {GUARD} | base64 -d > $O/ram_guard.py\npython3 $O/ram_guard.py probe.py 8 &"})]
+              + f"\necho {GUARD} | base64 -d > $O/ram_guard.py\npython3 $O/ram_guard.py probe.py 8 &"}),
+            ("anwar_cpu2", "dc2_r51_w4_fixed_x_f0_cpu_import", *x_import_bundle(), "", "-k 30s 45m", 2,
+             f"$V run.py --fold F0 --data {D} --out $R --import-checkpoint {wx}/cpu_checkpoint.zip --checkpoint-sha {XCK}",
+             {"no_panel": True, "attempts": 3, "pre": unpack(f"{wx}/fixed_x_F0_cpu_v1.zip", XC, "x_import_code")})]
 
 
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
