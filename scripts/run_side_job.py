@@ -17,6 +17,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_x5_overnight_queue as q  # noqa: E402
 
 
+def _plain_setup(rzip: str, sha: str, work: str) -> str:
+    """Extract the verified ZIP only; for a job that does not use the DEV panel."""
+    return (
+        "import hashlib, pathlib, shutil, zipfile\n"
+        f"z, w = pathlib.Path({rzip!r}), pathlib.Path({work!r})\n"
+        f"assert hashlib.sha256(z.read_bytes()).hexdigest() == {sha!r}, 'overlay SHA mismatch'\n"
+        "shutil.rmtree(w, ignore_errors=True); w.mkdir(parents=True)\n"
+        "zf = zipfile.ZipFile(z)\n"
+        "assert all((w / n).resolve().is_relative_to(w.resolve()) for n in zf.namelist())\n"
+        "zf.extractall(w); print('SETUP_OK')\n"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     for name in ("account", "config-name", "session", "queue-file", "worker-log", "job", "log-name"):
@@ -38,7 +51,8 @@ def main() -> int:
         # Only the part after the last worker start counts.
         text = Path(a.worker_log).read_text(encoding="utf-8", errors="replace").rsplit("[start] account=", 1)[-1]
         tail = text.rsplit("[JOB START]", 1)[-1]
-        if "[JOB LAUNCHED]" in tail and "[JOB ERROR]" not in tail:
+        trigger = "[gpu ready]" if job.get("no_panel") else "[JOB LAUNCHED]"
+        if trigger in tail and "[JOB ERROR]" not in tail:
             break
         if time.monotonic() > deadline:
             raise SystemExit("the worker did not launch in 3 h")
@@ -63,17 +77,19 @@ def main() -> int:
         log(f"[side] Already started, pid={pid}.")
     else:
         rzip = f"{q.REMOTE_BUNDLE_DIR}/{ov.name}"
+        runner._exec_inline(a.session, f"import pathlib; pathlib.Path({q.REMOTE_BUNDLE_DIR!r}).mkdir(parents=True, exist_ok=True)",
+                            timeout_s=45.0, retries=3)
         for att in range(1, 7):
             try:
                 runner._invoke(["upload", "-s", a.session, q.win_to_wsl_path(str(ov)), rzip],
-                               use_worker_config=True, timeout_s=90.0, check=True)
+                               use_worker_config=True, timeout_s=600.0, check=True)
                 break
             except Exception as exc:
                 log(f"[side upload retry {att}/6] {str(exc)[:180]}")
                 if att == 6:
                     raise
                 time.sleep(5 * att)
-        res = runner._exec_inline(a.session, q._build_setup_code(
+        res = runner._exec_inline(a.session, _plain_setup(rzip, sha, work) if job.get("no_panel") else q._build_setup_code(
             remote_base_zip=f"{q.REMOTE_BUNDLE_DIR}/{q.DEFAULT_BASE_BUNDLE.name}", remote_overlay_zip=rzip,
             expected_overlay_sha=sha, remote_data_dir=q.REMOTE_DATA_DIR,
             remote_dev_only_dir=q.REMOTE_DEV_ONLY_DIR, remote_work_dir=work), timeout_s=90.0, retries=3)
@@ -82,7 +98,8 @@ def main() -> int:
             raise SystemExit("setup failed")
         # The worker re-extracts a work dir without this file, which would delete the code of a live job.
         runner._exec_inline(
-            a.session, f"import pathlib; pathlib.Path({work!r}, 'scripts', 'train_g4_wave4.py').touch()",
+            a.session, f"import pathlib; w = pathlib.Path({work!r}); (w / 'scripts').mkdir(exist_ok=True); "
+            f"(w / 'scripts' / 'train_g4_wave4.py').touch(); (w / '.overlay_sha256').write_text({sha!r})",
             timeout_s=45.0, retries=2)
         res = runner._exec_inline(a.session, q._build_launch_code(
             remote_work_dir=work, remote_data_dir=q.REMOTE_DEV_ONLY_DIR, remote_out_dir=out,
@@ -128,6 +145,13 @@ def main() -> int:
                                use_worker_config=True, timeout_s=360.0, check=True)
                 ok = q._sha256_file(dst) == want
                 log(f"[side copy {'ok' if ok else 'BAD'}] {name} sha={want}")
+            if job.get("ack") and info["rc"] is None and files.keys() and all(
+                (partial / n).is_file() and q._sha256_file(partial / n) == h for n, h in files.items()
+            ):
+                # The job waits for this file before it exits, so the worker cannot stop the VM too early.
+                remote(f"import pathlib; o = pathlib.Path({out!r}); z = o / 'raw_outputs.zip'\n"
+                       f"import time; r = z.is_file() and time.time() - z.stat().st_mtime > 60 and len(list(o.glob('oof_*'))) == {len(files)}\n"
+                       "r and (o / 'COPIED').touch(); print('ACK_JSON:{}')", "ACK_JSON:")
         except Exception as exc:
             log(f"[side copy warn] {str(exc)[:160]}")
         if info["rc"] is not None or not info["alive"]:
