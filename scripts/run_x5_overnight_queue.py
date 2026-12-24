@@ -736,16 +736,16 @@ def _pull_checkpoint(runner: ColabRunner, session: str, job: dict[str, Any], _lo
         return have
     new = keep.parent / "checkpoint_new"
     new.mkdir(parents=True, exist_ok=True)
-    # One download must end in 360 s, so the tar comes in 12 MiB parts. Good parts survive a retry.
+    # One download must end in 360 s, so the tar comes in 4 MiB parts. Good parts survive a retry.
     want = pin[0].lower()
     res = runner._exec_inline(
         session,
         "import hashlib, json, pathlib, shutil\n"
-        f"r = pathlib.Path({remote!r}); d = pathlib.Path('/content/ckpt_parts') / {want!r}\n"
+        f"r = pathlib.Path({remote!r}); d = pathlib.Path('/content/ckpt_parts4') / {want!r}\n"
         "if not (d / 'ok.json').is_file():\n"
         "    shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True); hs = []\n"
         "    with (r / 'checkpoints.tar').open('rb') as f:\n"
-        "        while b := f.read(12 * 1024 * 1024):\n"
+        "        while b := f.read(4 * 1024 * 1024):\n"
         "            (d / f'p{len(hs):04d}').write_bytes(b); hs.append(hashlib.sha256(b).hexdigest())\n"
         "    (d / 'ok.json').write_text(json.dumps(hs))\n"
         "print('PARTS_JSON:' + json.dumps({'h': json.loads((d / 'ok.json').read_text())}))\n",
@@ -754,16 +754,16 @@ def _pull_checkpoint(runner: ColabRunner, session: str, job: dict[str, Any], _lo
     hashes = _parse_marker_json(res.stdout, "PARTS_JSON:")["h"]
     for i, part_sha in enumerate(hashes):
         lp = new / f"{want[:12]}.p{i:04d}"
-        for att in range(1, 6):
+        for att in range(1, 10):
             if lp.is_file() and _sha256_file(lp) == part_sha:
                 break
             try:
                 runner._invoke(
-                    ["download", "-s", session, f"/content/ckpt_parts/{want}/p{i:04d}", win_to_wsl_path(str(lp))],
-                    use_worker_config=True, timeout_s=360.0, check=True,
+                    ["download", "-s", session, f"/content/ckpt_parts4/{want}/p{i:04d}", win_to_wsl_path(str(lp))],
+                    use_worker_config=True, timeout_s=150.0, check=True,
                 )
             except Exception as exc:
-                _log(f"[ckpt part retry {att}/5] {i + 1}/{len(hashes)}: {str(exc)[:120]}")
+                _log(f"[ckpt part retry {att}/9] {i + 1}/{len(hashes)}: {str(exc)[:120]}")
                 time.sleep(5.0)
     with (new / CKPT_NAMES[0]).open("wb") as fh:
         for i in range(len(hashes)):
