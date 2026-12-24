@@ -1,5 +1,8 @@
-"""Add the Wave 4 jobs of the lead to the queues (batch 1: four CPU runs; batch 2: CPU, T4 and six L4 runs)."""
-import base64, hashlib, sys, zipfile
+"""Add the Wave 4 jobs of the lead to the queues (batch 1: four CPU runs; batch 2: CPU, T4 and six L4 runs).
+
+enqueue.py [name ...] adds only the named jobs; without names it adds each job that is not in its queue file.
+"""
+import base64, hashlib, json, sys, tarfile, zipfile
 from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
@@ -83,6 +86,38 @@ def batch2():
     ]
 
 
+RESTORE = "440652fb749e0e8df0d94dfdbe5052cc400b3f976311b3196584d78ad2f5cb72"
+RESTORE_IN = {"premodel.json": "a257095a63112cf841080c7af95c1cf00823a1e60f0d51284bd4a56de5c68f0a",
+              "pred_133_145.npz": "00da524c866ec497a746305dc165990949324d5b75229cb3e5441ededbd5eb45",
+              "model/manifest.json": "ea695010df193066a6a95ab476410f274c79f99f92a253f8f4265d3c07510d5e",
+              "model/rg_133/progress.json": "def8fae935ca72c507e8252e23744a70979d9059a7f4dfa37ac878f52864bfeb"}
+
+
+def restore_bundle():
+    """The restore ZIP plus the saved trial10 result from the PC copy; every file must have its known hash."""
+    out = R / "outputs" / "_w4_cpu" / "trial10_restore_with_state.zip"
+    with tarfile.open(R / "outputs/dc2_r51_w4_trial10_cpu/checkpoint/checkpoints.tar") as t:
+        data = {m.name.removeprefix("result/"): t.extractfile(m).read()
+                for m in t if m.isfile() and m.name.startswith("result/")}
+    sha = {k: hashlib.sha256(v).hexdigest() for k, v in data.items()}
+    seeds = json.loads(data["model/manifest.json"])["files"]
+    assert sha == RESTORE_IN | {f"model/rg_133/seed_{k}.npz": v for k, v in seeds.items()}, sha
+    code = (SRC / r"trial10_cpu_restore_ea695010\restore_ea695010.zip").read_bytes()
+    assert hashlib.sha256(code).hexdigest() == RESTORE
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for name, blob in [("restore_ea695010.zip", code)] + [(f"saved/{k}", v) for k, v in sorted(data.items())]:
+            z.writestr(zipfile.ZipInfo(name, (2026, 12, 24, 0, 0, 0)), blob)
+    return str(out), hashlib.sha256(out.read_bytes()).hexdigest()
+
+
+def batch3():
+    w = "/content/code_dc2_r51_w4_trial10_restore"
+    return [("anwar_cpu2", "dc2_r51_w4_trial10_restore", *restore_bundle(), JOBS[-1][4], "900s", 2,
+             f"$V -B {w}/restore_ea695010.zip --sha256 {RESTORE} --saved-manifest {w}/saved/model/manifest.json --data {D} --out $R",
+             {"no_panel": True, "attempts": 3,
+              "pre": f'echo "{RESTORE}  {w}/restore_ea695010.zip" | sha256sum -c - || exit 91\ncat /proc/loadavg'})]
+
+
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
     out = f"/content/out_{name}"
     venv = f"/content/venv_{name}"
@@ -117,7 +152,9 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2():
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3():
+        if sys.argv[1:] and name not in sys.argv[1:]:
+            continue
         opt = dict(more[0]) if more else {}
         pre = opt.pop("pre", "")
         z = SRC / rel  # an absolute rel replaces SRC
