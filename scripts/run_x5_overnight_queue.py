@@ -232,7 +232,7 @@ def _upload_in_parts(runner: ColabRunner, session: str, src: Path, rzip: str, sh
         timeout_s=45.0, retries=3)
     data, step = src.read_bytes(), 2 * 1024 * 1024
     parts = [data[o:o + step] for o in range(0, len(data), step)]
-    tmp = DEFAULT_LOGS_DIR / f"side_part_w{worker_id}.bin"
+    tmp = DEFAULT_LOGS_DIR / f"side_part_{session}_w{worker_id}.bin"
     for n, part in enumerate(parts):
         rpart = f"{rzip}.{sha[:8]}.p{n:03d}"
         tmp.write_bytes(part)

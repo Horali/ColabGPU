@@ -1,5 +1,5 @@
-"""Add the Wave 4 CPU jobs (D06, EX-LGB, EX-XGB, original L) to the two anwar CPU queues."""
-import base64, hashlib, json, os, sys
+"""Add the Wave 4 jobs of the lead to the queues (batch 1: four CPU runs; batch 2: CPU, T4 and six L4 runs)."""
+import base64, hashlib, sys, zipfile
 from pathlib import Path
 
 R = Path(__file__).resolve().parents[2]
@@ -9,38 +9,104 @@ PACK = base64.b64encode((R / "scripts/w4_cpu/pack.py").read_bytes()).decode()
 PY312 = "numpy==1.26.4 scipy==1.13.1 scikit-learn==1.5.2 joblib==1.4.2 threadpoolctl==3.5.0 psutil==6.1.1"
 PYL = "numpy==1.26.4 pandas==2.2.3 lightgbm==4.6.0 psutil==6.1.1"
 D = "/content/dc2_dev_only"
+TRIAL10 = "c6eb4c2ee3fb784f5c2be41f4d64b0d213df7b9445994fa3babda86c57f51928"
 JOBS = [
-    ("anwar_cpu1", "dc2_r51_w4_d06_f01", r"d06\d06.zip", "af147867fa9b287d293275629dad40e378c8bf7eb71e2801f56966a043bb096f", PY312, 20700, 1,
+    ("anwar_cpu1", "dc2_r51_w4_d06_f01", r"d06\d06.zip", "af147867fa9b287d293275629dad40e378c8bf7eb71e2801f56966a043bb096f", PY312, "20700s", 1,
      f"$V /content/w4zip/d06.zip --data {D} --out $R"),
-    ("anwar_cpu2", "dc2_r51_w4_ex_lgb_2tick", r"early_trees_p1\early_trees_p1_v2.zip", "cb37200b313b8d75224485c06d4a1958a9099dbb3f38385706711b855db5f895", "", 7200, 2,
+    ("anwar_cpu2", "dc2_r51_w4_ex_lgb_2tick", r"early_trees_p1\early_trees_p1_v2.zip", "cb37200b313b8d75224485c06d4a1958a9099dbb3f38385706711b855db5f895", "", "7200s", 2,
      f"$V run.py --arm EX-LGB --data {D} --out $R"),
-    ("anwar_cpu2", "dc2_r51_w4_ex_xgb_2tick", r"early_trees_p1\early_trees_p1_v2.zip", "cb37200b313b8d75224485c06d4a1958a9099dbb3f38385706711b855db5f895", "", 7200, 2,
+    ("anwar_cpu2", "dc2_r51_w4_ex_xgb_2tick", r"early_trees_p1\early_trees_p1_v2.zip", "cb37200b313b8d75224485c06d4a1958a9099dbb3f38385706711b855db5f895", "", "7200s", 2,
      f"$V run.py --arm EX-XGB --data {D} --out $R"),
-    ("anwar_cpu2", "dc2_r51_w4_l_original_2tick", r"l_original_2tick_v2\l_two_tick_v2.zip", "4aa33e3462e7e1cb9fa2c31288c411359626fc2d430183904cc6c2d92daff916", PYL, 5400, 2,
+    ("anwar_cpu2", "dc2_r51_w4_l_original_2tick", r"l_original_2tick_v2\l_two_tick_v2.zip", "4aa33e3462e7e1cb9fa2c31288c411359626fc2d430183904cc6c2d92daff916", PYL, "5400s", 2,
      f"$V -B /content/w4zip/l_two_tick_v2.zip --data {D} --out $R"),
+    ("anwar_cpu1", "dc2_r51_w4_trial10_cpu", r"trial10_cpu_first_anchor_v2\trial10_cpu.zip", TRIAL10,
+     "numpy==1.26.4 pandas==2.2.3 psutil==6.1.1; torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu", "20700s", 2,
+     f"$V -B /content/w4zip/trial10_cpu.zip --sha256 {TRIAL10} --data {D} --out $R"),
 ]
 
+OUT4 = SRC.parent
+CP = "77d8f027d63bb175d8571ed7b8fdadbcdd6e065763c1d352f483c5c5853f58e3"
+QF1 = "1bce7b8517f2208b98529df75d2c9c1fc43436c353191d2d40b31d3b72847b07"
+XC = "c26ba5806aeb6d68d9896e5c091e564c96cce8ed020bfd6321c806764ea63547"
+XT = "da168c320df5c72018cc9e1a7dcb93e3a669bc856a417331119c34f51e20a71e"
+PYG = "numpy==1.26.4{}; torch==2.5.1 --index-url https://download.pytorch.org/whl/cu124"
+BUNDLE = R / "outputs" / "_w4_cpu" / "q_f1_with_state.zip"
 
-def command(name, zname, sha, pins, limit, run, bundle_dir):
+
+def unpack(zpath, sha, folder):
+    """Clean code folder; the worker's own work dir holds extra marker files."""
+    return (f'echo "{sha}  {zpath}" | sha256sum -c - || exit 91\nmkdir -p /content/{folder}_$T0 && '
+            f"python3 -m zipfile -e {zpath} /content/{folder}_$T0 && cd /content/{folder}_$T0 || exit 95")
+
+
+def q_bundle():
+    """One ZIP with the operator ZIP and the model state; the worker sends it in small parts."""
+    items = [(SRC / r"q_f1_public_cont_p1\Q_F1_cpu_operator_v1.zip", QF1), (OUT4 / r"r51_w4_qx_qreplay\transport_m303.zip", CP)]
+    BUNDLE.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(BUNDLE, "w", zipfile.ZIP_STORED) as z:
+        for f, sha in items:
+            data = f.read_bytes()
+            assert hashlib.sha256(data).hexdigest() == sha, f
+            z.writestr(zipfile.ZipInfo(f.name, (2026, 12, 24, 0, 0, 0)), data)
+    return hashlib.sha256(BUNDLE.read_bytes()).hexdigest()
+
+
+def l4_job(name, sha, extra_args="", pins="", rel=None):
+    return ("anwar_l4", f"dc2_r51_w4_{name}_f01", rel or rf"{name}\{name}.zip", sha, PYG.format(pins), "20690", 2,
+            f"$V /content/w4zip/{name}.zip --data {D} --out $R{extra_args}",
+            {"cuda": True, "gpu_tier": "l4", "attempts": 3})
+
+
+def batch2():
+    w = "/content/code_dc2_r51_w4_q_f1_cont"
+    return [
+        ("anwar_cpu2", "dc2_r51_w4_q_f1_cont", str(BUNDLE), q_bundle(), "", "-k 20s 120m", 2,
+         f"$V run.py run --data {D} --checkpoint {w}/transport_m303.zip --sha {CP} "
+         "--tip fd8603af2858a1f193bf80e7b9f5ac7a158463f093cd725a8d6a390f757bbaa4 --out $R --through 386",
+         {"no_panel": True, "attempts": 3, "pre": f'echo "{CP}  {w}/transport_m303.zip" | sha256sum -c - || exit 91\n'
+          + unpack(f"{w}/Q_F1_cpu_operator_v1.zip", QF1, "q_f1_code")}),
+        ("anwar_cpu2", "dc2_r51_w4_fixed_x_f0_cpu", r"fixed_x_f0_cpu_p1\fixed_x_F0_cpu_v1.zip", XC, "", "-k 30s 180m", 2,
+         f"$V run.py --fold F0 --data {D} --out $R",
+         {"attempts": 3, "pre": unpack("/content/w4zip/fixed_x_F0_cpu_v1.zip", XC, "x_cpu_code")}),
+        ("x5_overnight_l4", "dc2_r51_w4_fixed_x_f0_t4", r"fixed_x_f0_t4_p1\fixed_x_F0_T4_v1.zip", XT, "", "-k 30s 170m", 2,
+         f"$V run_t4.py --data {D} --out $R",
+         {"cuda": True, "gpu_tier": "t4", "attempts": 3,
+          "pre": "export NVIDIA_TF32_OVERRIDE=0\n" + unpack("/content/w4zip/fixed_x_F0_T4_v1.zip", XT, "x_t4_code")}),
+        l4_job("wkexp01", "0dab73dea3ff2b356a45ed1fb7b0c256d6e0bd9918a3cc197048f0f9c56feafc"),
+        l4_job("a4_feature_tokens01", "db7e7d2b8a0842aa37c2381dafcf22e9eafa5394c9a138a56c09ad6dda416e92",
+               ' --issued-sha db7e7d2b8a0842aa37c2381dafcf22e9eafa5394c9a138a56c09ad6dda416e92 --start-utc "$START"'),
+        l4_job("xport01", "d478ff5f48357985c3a4653c0e62bca5706af93bb2b126f562c09e92bb9bf534"),
+        l4_job("pcond01", "c872a501a3e69179d9284fc5539104533bce75c774b87b9528f05e182f5af76e"),
+        l4_job("baglaw01", "f2596e4db8510a2d2d765e07d82a6ce0cd646e13830be3e2bd9ee79b5a4b06f2"),
+        l4_job("episode01", "d6af19a8db7b3cd89b01e734ce86dec54298a2afcce9b18187b65fc636b296a7", ' --start-utc "$START"',
+               " threadpoolctl==3.5.0", str(OUT4 / r"r51_w4_a4_episodic_adapter\episode01.zip")),
+    ]
+
+
+def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
     out = f"/content/out_{name}"
     venv = f"/content/venv_{name}"
     env = (f"[ -x {venv}/bin/python ] || uv venv -q --python 3.12 {venv}\n"
-           f"uv pip install -q --python {venv}/bin/python {pins}\nV={venv}/bin/python") if pins else "V=python3"
+           + "".join(f"uv pip install -q --python {venv}/bin/python {p.strip()} || exit 94\n" for p in pins.split(";"))
+           + f"V={venv}/bin/python") if pins else "V=python3"
     peak = ("import resource,subprocess,sys; r=subprocess.call(sys.argv[1:]); print('[peak] largest_process_rss_gib=%.2f' "
             "% (resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss/1048576), flush=True); sys.exit(r)")
     return f"""(
 O={out}; R=$O/result; T0=$(date +%s)
 date -u +"[time] start %FT%TZ"
+[ -f $O/start_utc ] || date -u +%Y-%m-%dT%H:%M:%SZ > $O/start_utc
+START=$(cat $O/start_utc); echo "[start_utc] $START"
 [ -d $R ] && mv $R $R.old.$T0
 echo {PACK} | base64 -d > $O/pack.py
 mkdir -p /content/w4zip && cp {bundle_dir}/{zname} /content/w4zip/
 echo "{sha}  /content/w4zip/{zname}" | sha256sum -c - || exit 91
 {env}
 $V -c "import sys,platform; print('[python]', sys.version, platform.machine())" || exit 92
+{pre}
 python3 $O/pack.py loop $O &
 L=$!
 rc=0
-python3 -c "{peak}" timeout {limit}s {run} || rc=$?
+python3 -c "{peak}" timeout {limit} {run} || rc=$?
 kill $L 2>/dev/null
 python3 $O/pack.py final $O $rc $T0 || exit 93
 date -u +"[time] end %FT%TZ"
@@ -51,8 +117,10 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run in JOBS:
-        z = SRC / rel
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2():
+        opt = dict(more[0]) if more else {}
+        pre = opt.pop("pre", "")
+        z = SRC / rel  # an absolute rel replaces SRC
         assert hashlib.sha256(z.read_bytes()).hexdigest() == sha, rel
         path = R / "queue" / f"{queue}_queue.json"
         data = q._load_queue(path)
@@ -63,9 +131,9 @@ def main():
             "name": name, "cadence": "w4_cpu", "window": 128, "epochs": 0, "n_seeds": 0, "threads": threads, "cuda": False,
             "remote_out_dir": f"/content/out_{name}", "local_out_dir": str(R / "outputs" / name),
             "overlay_zip": str(z), "overlay_sha256": sha, "remote_work_dir": f"/content/code_{name}",
-            "custom_cmd": command(name, z.name, sha, pins, limit, run, q.REMOTE_BUNDLE_DIR),
+            "custom_cmd": command(name, z.name, sha, pins, limit, run, q.REMOTE_BUNDLE_DIR, pre),
             "extra_downloads": ["job_status.json"], "checkpoint_export": f"/content/out_{name}/ck",
-            "reply_thread": THREAD, "status": "pending", "attempts": 0})
+            "reply_thread": THREAD, "status": "pending", "attempts": 0, **opt})
         q._save_queue_atomic(path, data)
         print("queued", queue, name)
 
