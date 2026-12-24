@@ -586,9 +586,10 @@ def _ensure_vm_ready(
 
     runner.install_headless_drive_shim(session, drive_root_rel=None)
     if not meta_ok:
-        # 419 MB lossless DEV-only pack instead of the 1.9 GB bundle; 4 MiB parts survive a slow uplink.
+        # 419 MB lossless DEV-only pack instead of the 1.9 GB bundle; 3 MiB parts survive a slow uplink.
         pack = dev_panel_pack.build(DEFAULT_BASE_BUNDLE)
-        worker_lib.RESUMABLE_CHUNK_BYTES = 4 * 1024 * 1024
+        worker_lib.RESUMABLE_CHUNK_BYTES = 3 * 1024 * 1024
+        worker_lib.RESUMABLE_CHUNK_RETRIES = 20
         _resumable_serialized_upload(runner, session, pack, REMOTE_BUNDLE_DIR, _log, session)
         dec = runner._exec_inline(
             session,
