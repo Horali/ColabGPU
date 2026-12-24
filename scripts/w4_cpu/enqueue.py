@@ -9,6 +9,7 @@ R = Path(__file__).resolve().parents[2]
 SRC = Path(r"C:\Users\child\.t3\worktrees\CrunchDAO\explore-dc2-r51-top1-4012c2acd92aa761\outputs\r51_w4_colab")
 THREAD = "mcp:launch:6bd415728f8c510377c83361ddf3d10d33d0f2f5ad99e30217f47446840c94bf"
 PACK = base64.b64encode((R / "scripts/w4_cpu/pack.py").read_bytes()).decode()
+GUARD = base64.b64encode((R / "scripts/w4_cpu/ram_guard.py").read_bytes()).decode()
 PY312 = "numpy==1.26.4 scipy==1.13.1 scikit-learn==1.5.2 joblib==1.4.2 threadpoolctl==3.5.0 psutil==6.1.1"
 PYL = "numpy==1.26.4 pandas==2.2.3 lightgbm==4.6.0 psutil==6.1.1"
 D = "/content/dc2_dev_only"
@@ -87,6 +88,7 @@ def batch2():
 
 
 RESTORE = "440652fb749e0e8df0d94dfdbe5052cc400b3f976311b3196584d78ad2f5cb72"
+PARITY = "79ac8ccb0f81bf29e789f4f81604f609a1146394b89b0fe42f8ab19197a43573"
 QSCALE = "80b9e4f6038a9d8e60d539f9aa145d6a66a11b53ea69de744cecf27e1dab56af"
 RESTORE_IN = {"premodel.json": "a257095a63112cf841080c7af95c1cf00823a1e60f0d51284bd4a56de5c68f0a",
               "pred_133_145.npz": "00da524c866ec497a746305dc165990949324d5b75229cb3e5441ededbd5eb45",
@@ -122,7 +124,14 @@ def batch3():
              {"no_panel": True, "attempts": 3,
               "pre": "export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2\n"
               "$V -c 'import numpy, pandas, scipy, psutil, threadpoolctl' || exit 92\ncat /proc/loadavg; free -m\n"
-              + unpack("/content/w4zip/q_scale_synthetic_cpu.zip", QSCALE, "q_scale_code")})]
+              + unpack("/content/w4zip/q_scale_synthetic_cpu.zip", QSCALE, "q_scale_code")}),
+            ("anwar_cpu2", "dc2_r51_w4_trial10_parity364", r"trial10_cpu_declared364_parallel_parity\declared364_parallel_parity.zip", PARITY,
+             JOBS[-1][4], "-k 20s 1800s", 2,
+             f"$V -B probe.py --kit /content/w4zip/declared364_parallel_parity.zip --sha256 {PARITY} --out $R",
+             {"no_panel": True, "attempts": 3,
+              "pre": "export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2\ncat /proc/loadavg; free -m\n"
+              + unpack("/content/w4zip/declared364_parallel_parity.zip", PARITY, "parity364_code")
+              + f"\necho {GUARD} | base64 -d > $O/ram_guard.py\npython3 $O/ram_guard.py probe.py 8 &"})]
 
 
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
