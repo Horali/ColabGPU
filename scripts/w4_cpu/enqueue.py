@@ -172,6 +172,16 @@ def x_heads():
               f'echo "{XH}  {w}/x_heads_f01_t4.zip" | sha256sum -c - || exit 91\necho "{XH0}  {w}/t4_checkpoint.zip" | sha256sum -c - || exit 91'})]
 
 
+def hold():
+    """Keep CPU2 (with its DEV data) for new packages: ends after 4 h or when /content/stop_hold exists."""
+    out = R / "outputs" / "_w4_cpu" / "hold.zip"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        z.writestr(zipfile.ZipInfo("hold.txt", (2026, 12, 24, 0, 0, 0)), "keep the machine ready\n")
+    return [("anwar_cpu2", "cpu2_hold_1224", str(out), hashlib.sha256(out.read_bytes()).hexdigest(), "", "14500s", 2,
+             "bash -c 'for i in $(seq 480); do [ -e /content/stop_hold ] && break; sleep 30; done'",
+             {"no_panel": True, "attempts": 3})]
+
+
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
     out = f"/content/out_{name}"
     venv = f"/content/venv_{name}"
@@ -206,7 +216,7 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads():
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads() + hold():
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         opt = dict(more[0]) if more else {}
