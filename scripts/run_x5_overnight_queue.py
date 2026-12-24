@@ -204,6 +204,57 @@ print("SETUP_OK", flush=True)
 """
 
 
+def _plain_setup(rzip: str, sha: str, work: str) -> str:
+    """Extract the verified ZIP only; for a job that does not use the DEV panel."""
+    return (
+        "import hashlib, pathlib, shutil, zipfile\n"
+        f"z, w = pathlib.Path({rzip!r}), pathlib.Path({work!r})\n"
+        f"assert hashlib.sha256(z.read_bytes()).hexdigest() == {sha!r}, 'overlay SHA mismatch'\n"
+        "shutil.rmtree(w, ignore_errors=True); w.mkdir(parents=True)\n"
+        "zf = zipfile.ZipFile(z)\n"
+        "assert all((w / n).resolve().is_relative_to(w.resolve()) for n in zf.namelist())\n"
+        "zf.extractall(w); print('SETUP_OK')\n"
+    )
+
+
+def _mark_work_dir(work: str, sha: str) -> str:
+    """The worker re-extracts a work dir without these files, which would delete the code of a live job."""
+    return (
+        f"import pathlib; w = pathlib.Path({work!r}); (w / 'scripts').mkdir(exist_ok=True); "
+        f"(w / 'scripts' / 'train_g4_wave4.py').touch(); (w / '.overlay_sha256').write_text({sha!r})"
+    )
+
+
+def _upload_in_parts(runner: ColabRunner, session: str, src: Path, rzip: str, sha: str, worker_id: int, _log) -> None:
+    """Send a file in 2 MiB parts: one upload request must end in about 60 s on a slow line."""
+    runner._exec_inline(
+        session, f"import pathlib; pathlib.Path({REMOTE_BUNDLE_DIR!r}).mkdir(parents=True, exist_ok=True)",
+        timeout_s=45.0, retries=3)
+    data, step = src.read_bytes(), 2 * 1024 * 1024
+    parts = [data[o:o + step] for o in range(0, len(data), step)]
+    tmp = DEFAULT_LOGS_DIR / f"side_part_w{worker_id}.bin"
+    for n, part in enumerate(parts):
+        rpart = f"{rzip}.{sha[:8]}.p{n:03d}"
+        tmp.write_bytes(part)
+        for att in range(1, 9):
+            try:
+                runner._invoke(["upload", "-s", session, win_to_wsl_path(str(tmp)), rpart],
+                               use_worker_config=True, timeout_s=120.0, check=True)
+                break
+            except Exception as exc:
+                _log(f"[part upload retry {att}/8] part {n + 1}/{len(parts)} ...{str(exc)[-160:]}")
+                if att == 8:
+                    raise
+                time.sleep(5 * att)
+    tmp.unlink(missing_ok=True)
+    _log(f"[upload] Sent {len(parts)} parts, {len(data):,} bytes.")
+    runner._exec_inline(
+        session, f"import pathlib; z = pathlib.Path({rzip!r}); "
+        f"ps = [pathlib.Path(f'{{z}}.{sha[:8]}.p{{n:03d}}') for n in range({len(parts)})]; "
+        "z.write_bytes(b''.join(p.read_bytes() for p in ps)); [p.unlink() for p in ps]",
+        timeout_s=90.0, retries=0)
+
+
 def _build_launch_code(
     *,
     remote_work_dir: str,
@@ -317,6 +368,7 @@ def _ensure_vm_ready(
     overlay_zip: Path,
     overlay_sha256: str,
     remote_work_dir: str,
+    no_panel: bool = False,
     deadline_mono: float,
     _log,
     _append_raw,
@@ -514,13 +566,22 @@ def _ensure_vm_ready(
         retries=2,
     )
     warm_info = _parse_marker_json(warm_chk.stdout, "WARM_JSON:")
-    meta_ok = bool(warm_info.get("meta_ok"))
+    meta_ok = bool(warm_info.get("meta_ok")) or no_panel
     w_ok = bool(warm_info.get("w_ok"))
     if meta_ok and w_ok:
         _log(
             f"[warm reuse] {session} already has verified {REMOTE_DEV_ONLY_DIR} and "
             f"{remote_work_dir} (sha={expected_sha[:12]}); skipped upload."
         )
+        return provisioned
+
+    if no_panel:
+        rzip = f"{REMOTE_BUNDLE_DIR}/{overlay_zip.name}"
+        _upload_in_parts(runner, session, overlay_zip, rzip, expected_sha, 0, _log)
+        res = runner._exec_inline(session, _plain_setup(rzip, expected_sha, remote_work_dir), timeout_s=120.0, retries=2)
+        if "SETUP_OK" not in (res.stdout or ""):
+            raise ColabRunnerError("Plain setup did not emit SETUP_OK")
+        runner._exec_inline(session, _mark_work_dir(remote_work_dir, expected_sha), timeout_s=45.0, retries=2)
         return provisioned
 
     runner.install_headless_drive_shim(session, drive_root_rel=None)
@@ -837,6 +898,7 @@ def main() -> int:
                     overlay_zip=j_overlay_zip,
                     overlay_sha256=j_overlay_sha,
                     remote_work_dir=j_remote_work_dir,
+                    no_panel=bool(job.get("no_panel")),
                     deadline_mono=deadline_mono,
                     _log=_log,
                     _append_raw=_append_raw,
