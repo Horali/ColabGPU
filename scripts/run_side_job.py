@@ -76,7 +76,7 @@ def main() -> int:
         res = runner._exec_inline(a.session, q._build_setup_code(
             remote_base_zip=f"{q.REMOTE_BUNDLE_DIR}/{q.DEFAULT_BASE_BUNDLE.name}", remote_overlay_zip=rzip,
             expected_overlay_sha=sha, remote_data_dir=q.REMOTE_DATA_DIR,
-            remote_dev_only_dir=q.REMOTE_DEV_ONLY_DIR, remote_work_dir=work), timeout_s=420.0, retries=0)
+            remote_dev_only_dir=q.REMOTE_DEV_ONLY_DIR, remote_work_dir=work), timeout_s=90.0, retries=3)
         raw(res.stdout)
         if "SETUP_OK" not in (res.stdout or ""):
             raise SystemExit("setup failed")
