@@ -960,11 +960,17 @@ def main() -> int:
                     "print('REATTACH_JSON:' + json.dumps(res))\n"
                 )
                 reattach = {"state": "none", "pid": None, "rc": None}
-                try:
-                    ra_res = runner._exec_inline(args.session, reattach_code, timeout_s=45.0, retries=2)
-                    reattach = _parse_marker_json(ra_res.stdout, "REATTACH_JSON:")
-                except Exception as exc:
-                    _log(f"[reattach warn] {j_name}: {exc}")
+                # A resume_only job (set by resume_workers.py) must never launch a second time.
+                resume_only = bool(job.get("resume_only"))
+                for ra_try in range(20 if resume_only else 1):
+                    try:
+                        ra_res = runner._exec_inline(args.session, reattach_code, timeout_s=45.0, retries=2)
+                        reattach = _parse_marker_json(ra_res.stdout, "REATTACH_JSON:")
+                        break
+                    except Exception as exc:
+                        _log(f"[reattach warn] {j_name}: {exc}")
+                        if resume_only:
+                            time.sleep(30.0)
 
                 pid: int | None = None
                 final_rc: int | None = None
@@ -975,10 +981,14 @@ def main() -> int:
                 elif reattach.get("state") == "running" and reattach.get("pid") is not None:
                     pid = int(reattach["pid"])
                     _log(f"[reattach] Re-attaching to live remote pid={pid} for {j_name}!")
+                elif resume_only:
+                    launch_tried = True
+                    raise ColabRunnerError("No live process to re-attach to; this job has no retry left")
                 else:
                     if job.get("checkpoint_import_dir"):
                         _push_checkpoint(runner, args.session, job, _log)
                     launch_tried = True
+                    _log(f"[JOB LAUNCHING] {j_name}")
                     launch_res = runner._exec_inline(
                         args.session,
                         _build_launch_code(
