@@ -87,6 +87,7 @@ def batch2():
 
 
 RESTORE = "440652fb749e0e8df0d94dfdbe5052cc400b3f976311b3196584d78ad2f5cb72"
+QSCALE = "80b9e4f6038a9d8e60d539f9aa145d6a66a11b53ea69de744cecf27e1dab56af"
 RESTORE_IN = {"premodel.json": "a257095a63112cf841080c7af95c1cf00823a1e60f0d51284bd4a56de5c68f0a",
               "pred_133_145.npz": "00da524c866ec497a746305dc165990949324d5b75229cb3e5441ededbd5eb45",
               "model/manifest.json": "ea695010df193066a6a95ab476410f274c79f99f92a253f8f4265d3c07510d5e",
@@ -115,7 +116,13 @@ def batch3():
     return [("anwar_cpu2", "dc2_r51_w4_trial10_restore", *restore_bundle(), JOBS[-1][4], "900s", 2,
              f"$V -B {w}/restore_ea695010.zip --sha256 {RESTORE} --saved-manifest {w}/saved/model/manifest.json --data {D} --out $R",
              {"no_panel": True, "attempts": 3,
-              "pre": f'echo "{RESTORE}  {w}/restore_ea695010.zip" | sha256sum -c - || exit 91\ncat /proc/loadavg'})]
+              "pre": f'echo "{RESTORE}  {w}/restore_ea695010.zip" | sha256sum -c - || exit 91\ncat /proc/loadavg'}),
+            ("anwar_cpu2", "dc2_r51_w4_q_scale_synthetic", r"q_scale_synthetic_cpu\q_scale_synthetic_cpu.zip", QSCALE, "", "7200s", 2,
+             "$V -B run.py --out $R",
+             {"no_panel": True, "attempts": 3,
+              "pre": "export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2\n"
+              "$V -c 'import numpy, pandas, scipy, psutil, threadpoolctl' || exit 92\ncat /proc/loadavg; free -m\n"
+              + unpack("/content/w4zip/q_scale_synthetic_cpu.zip", QSCALE, "q_scale_code")})]
 
 
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
