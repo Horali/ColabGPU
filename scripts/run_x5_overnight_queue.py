@@ -618,7 +618,12 @@ def _ensure_vm_ready(
     overlay_wsl = win_to_wsl_path(str(overlay_zip))
     ov_ok = False
     ov_err: Exception | None = None
+    if overlay_zip.stat().st_size > 2 * 1024 * 1024:
+        _upload_in_parts(runner, session, overlay_zip, remote_overlay_zip, expected_sha, 0, _log)
+        ov_ok = True
     for att in range(1, 7):
+        if ov_ok:
+            break
         try:
             runner._invoke(
                 ["upload", "-s", session, overlay_wsl, remote_overlay_zip],

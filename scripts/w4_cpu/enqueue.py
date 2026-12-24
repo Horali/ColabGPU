@@ -88,6 +88,8 @@ def batch2():
 
 
 RESTORE = "440652fb749e0e8df0d94dfdbe5052cc400b3f976311b3196584d78ad2f5cb72"
+XH = "aaeac47e736e9f34fa33c895e9bddfc45f5a781217509522f9600711c633614f"
+XH0 = "c507c843fe5f8711a558e27d4c142a98ccfdb2c355c8497f1313292318ae0d0a"
 XCK = "44e4d5a73f122fba2769680ed76a216ccd2f0b6d6b278aec9e043a992825a75e"
 PARITY = "79ac8ccb0f81bf29e789f4f81604f609a1146394b89b0fe42f8ab19197a43573"
 QSCALE = "80b9e4f6038a9d8e60d539f9aa145d6a66a11b53ea69de744cecf27e1dab56af"
@@ -152,6 +154,24 @@ def batch3():
              {"no_panel": True, "attempts": 3, "pre": unpack(f"{wx}/fixed_x_F0_cpu_v1.zip", XC, "x_import_code")})]
 
 
+def x_heads():
+    """T4 research run: the code ZIP plus the earlier F0 model in one bundle."""
+    out = R / "outputs" / "_w4_cpu" / "x_heads_with_f0.zip"
+    items = [(SRC / r"xhweak_f01_t4\x_heads_f01_t4.zip", XH), (OUT4 / r"r51_w4_returns\fixed_x_f0_t4\result\t4_checkpoint.zip", XH0)]
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for f, sha in items:
+            data = f.read_bytes()
+            assert hashlib.sha256(data).hexdigest() == sha, f
+            z.writestr(zipfile.ZipInfo(f.name, (2026, 12, 24, 0, 0, 0)), data)
+    w = "/content/code_dc2_r51_x_heads_f01_t4"
+    script = base64.b64encode((R / "scripts/w4_cpu/x_heads_t4.sh").read_bytes().replace(b"\r\n", b"\n")).decode()
+    return [("x5_overnight_l4", "dc2_r51_x_heads_f01_t4", str(out), hashlib.sha256(out.read_bytes()).hexdigest(), "", "-k 60s 12060s", 2,
+             f"bash $O/x_heads_t4.sh {w}/x_heads_f01_t4.zip {w}/t4_checkpoint.zip {D} $R",
+             {"cuda": True, "gpu_tier": "t4", "attempts": 3,
+              "pre": f'export NVIDIA_TF32_OVERRIDE=0\necho {script} | base64 -d > $O/x_heads_t4.sh\n'
+              f'echo "{XH}  {w}/x_heads_f01_t4.zip" | sha256sum -c - || exit 91\necho "{XH0}  {w}/t4_checkpoint.zip" | sha256sum -c - || exit 91'})]
+
+
 def command(name, zname, sha, pins, limit, run, bundle_dir, pre=""):
     out = f"/content/out_{name}"
     venv = f"/content/venv_{name}"
@@ -186,7 +206,7 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3():
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads():
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         opt = dict(more[0]) if more else {}
