@@ -41,7 +41,7 @@ def main() -> int:
         # A worker that re-attaches to a live job writes "[reattach]"; the panel is on the VM then too.
         # When the worker itself runs this job, wait for its launch and only copy files.
         own = tail.lstrip().startswith(f"{a.job} ")
-        triggers = ("[gpu ready]",) if job.get("no_panel") and not own else ("[JOB LAUNCHED]", "[reattach]")
+        triggers = ("[gpu ready]", "[cpu ready]") if job.get("no_panel") and not own else ("[JOB LAUNCHED]", "[reattach]")
         if any(t in tail for t in triggers) and "[JOB ERROR]" not in tail:
             break
         if time.monotonic() > deadline:
