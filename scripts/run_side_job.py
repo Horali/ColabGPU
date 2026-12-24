@@ -3,7 +3,7 @@
 The job stays "pending" in the worker's queue. When the worker reaches it, the worker re-attaches
 to the live process, downloads the final files and stops the VM. This helper never requests, adopts
 or stops a VM. It waits until the worker has launched its own job (the DEV panel is then on the VM),
-starts the side job, and copies each new oof_*.npz with its report to <local_out_dir>/partial.
+starts the side job, and copies each finished oof_* file to <local_out_dir>/partial.
 """
 
 from __future__ import annotations
@@ -113,21 +113,21 @@ def main() -> int:
                 f"load1={info['load1']} mem_avail={info['mem_avail_gib']}GiB")
         polls += 1
         try:
-            arms = remote(
-                f"import json, pathlib; r = pathlib.Path({out!r}) / 'benchmark_report.json'\n"
-                "d = json.loads(r.read_text()) if r.is_file() else {'arms': {}}\n"
-                "print('ARMS_JSON:' + json.dumps({k: v['sha256'] for k, v in d['arms'].items()}))",
-                "ARMS_JSON:",
+            # Only files that did not change for 45 s: a family file can still be in writing.
+            files = remote(
+                f"import hashlib, json, pathlib, time; o = pathlib.Path({out!r})\n"
+                "fs = [p for p in o.glob('oof_*') if time.time() - p.stat().st_mtime > 45]\n"
+                "print('FILES_JSON:' + json.dumps({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in fs}))",
+                "FILES_JSON:",
             )
-            for arm, want in arms.items():
-                dst = partial / f"oof_{arm}.npz"
+            for name, want in files.items():
+                dst = partial / name
                 if dst.is_file() and q._sha256_file(dst) == want:
                     continue
-                for name in (dst.name, "benchmark_report.json"):
-                    runner._invoke(["download", "-s", a.session, f"{out}/{name}", q.win_to_wsl_path(str(partial / name))],
-                                   use_worker_config=True, timeout_s=360.0, check=True)
+                runner._invoke(["download", "-s", a.session, f"{out}/{name}", q.win_to_wsl_path(str(dst))],
+                               use_worker_config=True, timeout_s=360.0, check=True)
                 ok = q._sha256_file(dst) == want
-                log(f"[side copy {'ok' if ok else 'BAD'}] {dst.name} sha={want}")
+                log(f"[side copy {'ok' if ok else 'BAD'}] {name} sha={want}")
         except Exception as exc:
             log(f"[side copy warn] {str(exc)[:160]}")
         if info["rc"] is not None or not info["alive"]:
