@@ -197,6 +197,17 @@ def x_heads_resume():
     return jobs
 
 
+def x_live():
+    """Live-bot slot X on the 12 vCPU L4 machine. Restarts are allowed; the result folder must stay."""
+    name, zname = "dc2_r51_w4_x_cpu_live", "x_cpu_job_v1.zip"
+    sha = "13b208d8d0d38a124589b2f93cccecae34b10c330da1d5f292ef7d797c2ae829"
+    code = base64.b64encode((R / "scripts/w4_cpu/x_live.py").read_bytes().replace(b"\r\n", b"\n")).decode()
+    z = f"/content/dc2_bundles/{zname}"
+    cmd = (f'(\nO=/content/out_{name}\necho "{sha}  {z}" | sha256sum -c - || exit 91\n'
+           f"echo {code} | base64 -d > $O/x_live.py\npython3 -u $O/x_live.py {z} {D} $O\nexit 0\n)")
+    return [("anwar_l4", name, str(OUT4 / "r51_w4_x_cpu_job" / zname), sha, "", "", 8, "", {"custom_cmd": cmd, "ack": True})]
+
+
 def hold():
     """Keep CPU2 (with its DEV data) for new packages: ends after 4 h or when /content/stop_hold exists."""
     out = R / "outputs" / "_w4_cpu" / "hold.zip"
@@ -241,7 +252,7 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads() + x_heads_resume() + hold():
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads() + x_heads_resume() + x_live() + hold():
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         opt = dict(more[0]) if more else {}
@@ -260,6 +271,8 @@ def main():
             "custom_cmd": command(name, z.name, sha, pins, limit, run, q.REMOTE_BUNDLE_DIR, pre),
             "extra_downloads": ["job_status.json"], "checkpoint_export": f"/content/out_{name}/ck",
             "reply_thread": THREAD, "status": "pending", "attempts": 0, **opt})
+        if "custom_cmd" in opt:  # an own wrapper: no result tar
+            del data["jobs"][-1]["checkpoint_export"]
         q._save_queue_atomic(path, data)
         print("queued", queue, name)
 

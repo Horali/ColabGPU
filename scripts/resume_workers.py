@@ -19,7 +19,9 @@ WORKERS = {
     "ColabGPU-Anwar-CPU2": ("anwar", "anwar_cpu2.json", "anwar_cpu2", "anwar_cpu2"),
     "ColabGPU-X5-GPU": ("xscripts5", "x5_overnight_l4.json", "x5_l4_overnight", "x5_overnight_l4"),
 }
-HELPERS = {"ColabGPU-Anwar-News": ("ColabGPU-Anwar-L4", "domain_news_l4")}
+# task: (worker task, job that must still be open; None = the helper ends by itself when all files are copied)
+HELPERS = {"ColabGPU-Anwar-News": ("ColabGPU-Anwar-L4", None),
+           "ColabGPU-Anwar-CPU2Side": ("ColabGPU-Anwar-L4", "dc2_r51_w4_x_cpu_live")}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -123,8 +125,8 @@ def main():
             time.sleep(60)
     for task, (main_task, job) in HELPERS.items():
         data = q._load_queue(ROOT / "queue" / f"{WORKERS[main_task][3]}_queue.json")
-        if main_task in ok and any(j["name"] == job and j["status"] == "running" for j in data["jobs"]) \
-                and not busy(task, f"--job {job}"):
+        if main_task in ok and (job is None or any(j["name"] == job and j["status"] in ("pending", "running") for j in data["jobs"])) \
+                and not busy(task, f"--job {job}" if job else "copy_parts.py"):
             log(f"[resume] {task}: helper for {job}")
             if not dry:
                 ps(f"Start-ScheduledTask '{task}' -ErrorAction Stop")
