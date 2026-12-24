@@ -172,6 +172,31 @@ def x_heads():
               f'echo "{XH}  {w}/x_heads_f01_t4.zip" | sha256sum -c - || exit 91\necho "{XH0}  {w}/t4_checkpoint.zip" | sha256sum -c - || exit 91'})]
 
 
+def x_heads_resume():
+    """Finish the lost F1 export of run2 (no fit). Two jobs, so that the export is on the PC before verify starts."""
+    code = (SRC / r"xhweak_f01_t4\x_heads_f01_t4.zip").read_bytes()
+    assert hashlib.sha256(code).hexdigest() == XH
+    script = (R / "scripts/w4_cpu/x_heads_resume.sh").read_bytes().replace(b"\r\n", b"\n")
+    saved = R / "outputs" / "dc2_r51_x_heads_f01_t4_run2" / "result" / "run"
+    jobs = []
+    for mode in ("resume", "verify"):
+        name = f"dc2_r51_x_heads_f01_t4_{mode}"
+        out, w = R / "outputs" / "_w4_cpu" / f"x_heads_{mode}.zip", f"/content/code_{name}"
+        files = [("x_heads_f01_t4.zip", code), ("x_heads_resume.sh", script)]
+        if mode == "resume":
+            files += [(f"run/{f.name}", f.read_bytes()) for f in sorted(saved.iterdir())]
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+            for n, data in files:
+                z.writestr(zipfile.ZipInfo(n, (2026, 12, 25, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
+        opt = {"cuda": True, "gpu_tier": "t4", "attempts": 3, "close_after": "2026-12-25T04:27:00+07:00",
+               "pre": f'export NVIDIA_TF32_OVERRIDE=0\necho "{XH}  {w}/x_heads_f01_t4.zip" | sha256sum -c - || exit 91'}
+        if mode == "verify":
+            opt["needs_done"] = "dc2_r51_x_heads_f01_t4_resume"
+        jobs.append(("x5_overnight_l4", name, str(out), hashlib.sha256(out.read_bytes()).hexdigest(), "", "-k 60s 12060s", 2,
+                     f"bash {w}/x_heads_resume.sh {mode} {w}/x_heads_f01_t4.zip {D} $R {w}/run", opt))
+    return jobs
+
+
 def hold():
     """Keep CPU2 (with its DEV data) for new packages: ends after 4 h or when /content/stop_hold exists."""
     out = R / "outputs" / "_w4_cpu" / "hold.zip"
@@ -216,7 +241,7 @@ exit 0
 def main():
     sys.path.insert(0, str(R / "scripts"))
     import run_x5_overnight_queue as q
-    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads() + hold():
+    for queue, name, rel, sha, pins, limit, threads, run, *more in JOBS + batch2() + batch3() + x_heads() + x_heads_resume() + hold():
         if sys.argv[1:] and name not in sys.argv[1:]:
             continue
         opt = dict(more[0]) if more else {}
