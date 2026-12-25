@@ -20,8 +20,7 @@ WORKERS = {
     "ColabGPU-X5-GPU": ("xscripts5", "x5_overnight_l4.json", "x5_l4_overnight", "x5_overnight_l4"),
 }
 # task: (worker task, job that must still be open; None = the helper ends by itself when all files are copied)
-HELPERS = {"ColabGPU-Anwar-News": ("ColabGPU-Anwar-L4", None),
-           "ColabGPU-Anwar-CPU2Side": ("ColabGPU-Anwar-L4", "dc2_r51_w4_x_cpu_live")}
+HELPERS = {}
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
