@@ -18,6 +18,7 @@ WORKERS = {
     "ColabGPU-Anwar-CPU1": ("anwar", "anwar_cpu1.json", "anwar_cpu1", "anwar_cpu1"),
     "ColabGPU-Anwar-CPU2": ("anwar", "anwar_cpu2.json", "anwar_cpu2", "anwar_cpu2"),
     "ColabGPU-X5-GPU": ("xscripts5", "x5_overnight_l4.json", "x5_l4_overnight", "x5_overnight_l4"),
+    "ColabGPU-X5-CPU2": ("xscripts5", "x5_overnight_cpu2.json", "x5_cpu2_overnight", "x5_overnight_cpu2"),
 }
 # task: (worker task, job that must still be open; None = the helper ends by itself when all files are copied)
 HELPERS = {}
