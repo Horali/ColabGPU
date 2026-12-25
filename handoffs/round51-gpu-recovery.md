@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-25 21:04
+Updated: 2026-12-25 21:38
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -8,9 +8,10 @@ Touches: CrunchDAO
 Manage and verify Round 51 DataCrunch and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
 
 ## Current state
-- **Job A (`dc2_r51_w4_l_ordtarget_f01_v2`) — DONE, VERIFIED, SENT (`21:04`):** `rc=0`, `28.46 min` (`13:12:28`–`13:41:00 UTC`), peak `1.37 GiB` on `anwar_cpu2`. Verified `outputs/dc2_r51_w4_l_ordtarget_f01_v2/raw_outputs.zip` (`2,000,135 B`, SHA-256 `0e72c91c...`, 522,382 finite rows) and `run_complete.json` (`cbb6207d...`) plus all detached hashes (`PREFIT b53669be...`, `CHECKPOINT 386 d2194817...`, `F01 d3730fd7...`, `PRED 1d46d5c1...`); sent to TOP 1 PERCENTT. `anwar_cpu2` finishing `checkpoints.tar` download then auto-stops.
-- **Job B (`dc2_r51_w4_l_leafmonth_f01_v2`, priority 2, running on `xscripts5`):** `ColabGPU-X5-CPU2` (`x5_cpu2_overnight`, 2 vCPUs, 12.67 GiB, `attempts: 3`). DEV panel uploaded & verified (`20:57`); brief 120s inline timeout during overlay assembly (`setup error 1/5`, attempt not counted) retrying on warm VM now. Expected end `~21:45–22:30 WIB` (well before `24:00 WIB`). No score, nothing to Dot.
-- **Account rule & balances (2026-12-25 19:35):** spend CU on **`xscripts5` (`477.39 CU`) first** over `anwar` (`154.13 CU`); use `anwar` only when `xscripts5` cannot allocate the tier or a single run exceeds `xscripts5`'s ~4 h session cap. `L4` stays default for GPU jobs.
+- **Job A (`dc2_r51_w4_l_ordtarget_f01_v2`) — DONE, VERIFIED, SENT (`21:04`):** `rc=0`, `28.46 min` (`13:12:28`–`13:41:00 UTC`), peak `1.37 GiB` on `anwar_cpu2`. Verified `outputs/dc2_r51_w4_l_ordtarget_f01_v2/raw_outputs.zip` (`2,000,135 B`, SHA-256 `0e72c91c...`, 522,382 finite rows) and `run_complete.json` (`cbb6207d...`) plus all detached hashes (`PREFIT b53669be...`, `CHECKPOINT 386 d2194817...`, `F01 d3730fd7...`, `PRED 1d46d5c1...`); sent to TOP 1 PERCENTT.
+- **Job 1 optional (`dc2_r51_w4_lambdamart_f01`, low priority, appended `21:36`):** appended to `queue/anwar_cpu2_queue.json` (`attempts: 3`) to reuse warm `anwar_cpu2` (verified `/content/dc2_dev_only` already present, zero DEV upload). Starts right after Job A's final `checkpoints.tar` finishes (~`21:40 WIB`, before `22:14 WIB` cutoff; return by `23:29 WIB`). `UTIL-TOP6-01` **left out** (cannot meet `22:00 WIB` cutoff; told lead).
+- **Job B (`dc2_r51_w4_l_leafmonth_f01_v2`, priority 2, running on `xscripts5`):** `ColabGPU-X5-CPU2` (`x5_cpu2_overnight`, 2 vCPUs, 12.67 GiB, `attempts: 3`). DEV upload past 80/134 chunks (finishes ~`21:50 WIB`), expected end `~22:25–23:30 WIB` (before `24:00 WIB`). No score, nothing to Dot.
+- **Account rule & balances (2026-12-25 19:35):** spend CU on **`xscripts5` (`477.39 CU`) first** over `anwar` (`154.13 CU`); use `anwar` only when `xscripts5` cannot allocate the tier, a single run exceeds `xscripts5`'s ~4 h cap, or a warm `anwar` VM already holds `/content/dc2_dev_only`. `L4` stays default for GPU jobs.
 
 - **Slot N real-data CPU check (`dc2_r51_w4_n_cpu_job`) — DONE, VERIFIED, SENT (`14:42`):** ran on `ColabGPU-X5-CPU2` (`xscripts5` Standard CPU after `--high-mem` 503: 2 vCPUs, 12.67 GiB RAM, `~0.14 CU` total). Package `n_cpu_job_v1.zip` (`191c3287...`), `rc=0`, `53.47 min` (`train=3084.1 s`, `infer133..145=3.7–5.2 s`, `compare=3.5 s`). Exact match: `rows=31755`, `keys_equal=true`, `max_difference=0.0`, all 13 monthly correlations `1.0`, all 5 seed weight files `max_difference=0.0`. Verified `outputs/dc2_r51_w4_n_cpu_job/n_cpu_job_result.zip` (`213,638 B`, SHA-256 `0190bb7d...`) and sent with `compare.json` to TOP 1 PERCENTT. `ColabGPU-X5-CPU2` is in `scripts/resume_workers.py`.
 
