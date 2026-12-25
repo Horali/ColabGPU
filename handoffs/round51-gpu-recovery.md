@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-25 22:49
+Updated: 2026-12-26 00:39
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -8,11 +8,13 @@ Touches: CrunchDAO
 Manage and verify Round 51 DataCrunch and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
 
 ## Current state
-- **N-REFIT13 (live-bot synthetic check) — NOT STARTED (`22:49`):** requires dedicated CPU-only Linux VM with `>=10` usable cores and `>=16 GiB` RAM (no GPU / no masking). Colab CPU-only tops out at `8` vCPUs (`Standard: 2 vCPUs, 12.67 GiB, ~0.08 CU/hr; High-RAM: 8 vCPUs, 51.0 GiB, ~0.26 CU/hr, 503 on xscripts5 today`). Verified `n_refit13.zip` SHA-256 (`b70cb9f8...`), left unlaunched, and reported available CPU specs to TOP 1 PERCENTT.
+All queues are idle (`0` active assignments, `0.00 CU/hr`; balances `xscripts5` `477.03 CU`, `anwar` `153.95 CU`).
+
+- **N-REFIT13 (live-bot synthetic check) — NOT STARTED (`00:39`):** requires dedicated CPU-only Linux VM with `>=10` usable cores (after cgroup quota/period) and `>=16 GiB` RAM, no GPU. Live probes confirmed no allocatable Colab CPU/TPU meets this: Standard CPU = `2` vCPUs (`12.67 GiB`, `~0.08 CU/hr`); High-RAM CPU = `8` vCPUs (`51.0 GiB`, `~0.26 CU/hr`, 503 on `xscripts5`); TPU `V5E1` (allocated & stopped cleanly on `xscripts5`, `0.00 CU` billed) = `3.43 CU/hr`, `44.58 GiB` RAM free, `225.31 GiB` disk free, no CUDA, `uv` preinstalled, `nproc=24`, **but `/sys/fs/cgroup/cpu.max = 400000 100000` caps it to `4` usable cores** (`<10`); TPU `V6E1` = HTTP 502 on both `xscripts5` and `anwar` (`300s` timeout). Reported facts to TOP 1 PERCENTT and DOT THINGS.
 - **Job A (`dc2_r51_w4_l_ordtarget_f01_v2`) — DONE, VERIFIED, SENT (`21:04`):** `rc=0`, `28.46 min`, peak `1.37 GiB` on `anwar_cpu2`. Verified `raw_outputs.zip` (`0e72c91c...`, 522,382 rows) and `run_complete.json` (`cbb6207d...`); sent to TOP 1 PERCENTT.
-- **Job 1 optional (`dc2_r51_w4_lambdamart_f01`) — DONE, VERIFIED, SENT (`21:50`):** reused warm `anwar_cpu2`, `rc=0`, `7.39 min`, peak `0.65 GiB`, `fit_count=4`. Verified `raw_outputs.zip` (`ab91c542...`) and `run_complete.json` (`c7adbd20...`); sent to TOP 1 PERCENTT. `anwar` idle (`153.95 CU`). `UTIL-TOP6-01` left out (missed `22:00 WIB` cutoff).
-- **Job B (`dc2_r51_w4_l_leafmonth_f01_v2`) — DONE, VERIFIED, SENT (`22:49`):** `rc=0`, `18.79 min` (`14:51:50`–`15:10:40 UTC`), peak `1.48 GiB` on `xscripts5` (`x5_cpu2_overnight`). Verified `outputs/dc2_r51_w4_l_leafmonth_f01_v2/raw_outputs.zip` (`4,063,701 B`, SHA-256 `f6220c47...`, `original_f01.npz` + `f01.npz` 522,382 finite rows each) and `run_complete.json` (`681447e2...`); sent to TOP 1 PERCENTT before `24:00 WIB`. `x5_cpu2_overnight` finishing final `checkpoints.tar` download then auto-stops cleanly.
-- **Account rule & balances (2026-12-25 19:35):** spend CU on **`xscripts5` (`~477.2 CU`) first** over `anwar` (`153.95 CU`, idle); use `anwar` only when `xscripts5` cannot allocate the tier, a single run exceeds `xscripts5`'s ~4 h cap, or a warm `anwar` VM already holds `/content/dc2_dev_only`. `L4` stays default for GPU jobs.
+- **Job 1 optional (`dc2_r51_w4_lambdamart_f01`) — DONE, VERIFIED, SENT (`21:50`):** reused warm `anwar_cpu2`, `rc=0`, `7.39 min`, peak `0.65 GiB`, `fit_count=4`. Verified `raw_outputs.zip` (`ab91c542...`) and `run_complete.json` (`c7adbd20...`); sent to TOP 1 PERCENTT. `UTIL-TOP6-01` left out (missed `22:00 WIB` cutoff).
+- **Job B (`dc2_r51_w4_l_leafmonth_f01_v2`) — DONE, VERIFIED, SENT & CLOSED (`22:49`):** `rc=0`, `18.79 min`, peak `1.48 GiB` on `xscripts5`. Verified `raw_outputs.zip` (`f6220c47...`) and `run_complete.json` (`681447e2...`); received, verified, and scored by TOP 1 PERCENTT before `24:00 WIB`. VM stopped cleanly (`23:52`, `477.03 CU`).
+- **Account rule & balances (2026-12-25 19:35):** spend CU on **`xscripts5` (`477.03 CU`) first** over `anwar` (`153.95 CU`); use `anwar` only when `xscripts5` cannot allocate the tier, a single run exceeds `xscripts5`'s ~4 h cap, or a warm `anwar` VM already holds `/content/dc2_dev_only`. `L4` stays default for GPU jobs.
 
 - **Slot N real-data CPU check (`dc2_r51_w4_n_cpu_job`) — DONE, VERIFIED, SENT (`14:42`):** ran on `ColabGPU-X5-CPU2` (`xscripts5` Standard CPU after `--high-mem` 503: 2 vCPUs, 12.67 GiB RAM, `~0.14 CU` total). Package `n_cpu_job_v1.zip` (`191c3287...`), `rc=0`, `53.47 min` (`train=3084.1 s`, `infer133..145=3.7–5.2 s`, `compare=3.5 s`). Exact match: `rows=31755`, `keys_equal=true`, `max_difference=0.0`, all 13 monthly correlations `1.0`, all 5 seed weight files `max_difference=0.0`. Verified `outputs/dc2_r51_w4_n_cpu_job/n_cpu_job_result.zip` (`213,638 B`, SHA-256 `0190bb7d...`) and sent with `compare.json` to TOP 1 PERCENTT. `ColabGPU-X5-CPU2` is in `scripts/resume_workers.py`.
 
