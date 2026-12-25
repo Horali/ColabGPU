@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-26 01:51
+Updated: 2026-12-26 03:23
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -8,7 +8,9 @@ Touches: CrunchDAO
 Manage and verify Round 51 DataCrunch and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
 
 ## Current state
-- **`dc2_r51_w4_n_calendar_v2` (first priority, started `01:50`):** queued in `queue/anwar_l4_queue.json` (`ColabGPU-Anwar-L4`, `--gpu-tier l4`, `anwar` `153.95 CU`, `no_panel: true`, `attempts: 3`, 6 h limit, useful until Sun 27 Dec `12:00 WIB`). Uses `anwar` L4 (approved immediately after `xscripts5` L4 timed out at `01:25`, and avoids `xscripts5`'s ~4 h cutoff on a non-resumable 1–4 h run). Verified `n_calendar_job_v2.zip` (`40,222 B`, SHA-256 `f3278d77...`, drops root to `nobody` and switches `--ping-url` when `NO_NETLOCK=1`). Wrapper enforces `>=10` usable cores + `>=16 GiB` free RAM before launch, aborts immediately if `submission/0.log` shows `serial_2`, and emits `[EARLY_TIMING_CHECK]` after 3 trainings in `ramp/` so we report train/infer timings to TOP 1 PERCENTT. Nothing goes to Dot.
+All queues are idle (`0` active assignments, `0.00 CU/hr`; balances `xscripts5` `477.03 CU`, `anwar` `152.06 CU`).
+
+- **`dc2_r51_w4_n_calendar_v2` (first priority) — DONE, VERIFIED, SENT (`03:23`):** `RESULT N_calendar: PASS` (`exit code 0`, `31.25 min`, `~1.89 CU`) on `anwar` L4 (`12` usable cores, `cpu.max = max 100000`, `51.43 GiB` free RAM, `CUDA_VISIBLE_DEVICES=""`, `torch 2.7.1+cu126 cuda_available=False`). `parallel fits 30, serial fits 0` (avg `41.0 s`/fit, `1.2 s`/forecast; `5/5` cases PASS: `whitelist`, `install`, `submission_run`, `cloud_run` 354 moons 791–1144, `next_week` 1145). Verified `outputs/dc2_r51_w4_n_calendar_v2/n_calendar_v2_result.zip` (`66,718 B`, SHA-256 `4700e1b8...`, `398` entries) and sent to TOP 1 PERCENTT. Nothing sent to Dot. `anwar_l4` stopped cleanly (`03:22`). Note: `train.log` grew to 139 MB from pip resolver output, which stalled `run_x5_overnight_queue.py`'s 64 KB log streamer after `rc=0`; downloaded the verified outputs directly, stopped `anwar_l4`, and marked the queue `done`.
 - **`xscripts5` idle:** `477.03 CU`, `0` active assignments. `N-REFIT13` is closed; TPU search stopped.
 - **Job A (`dc2_r51_w4_l_ordtarget_f01_v2`) — DONE, VERIFIED, SENT (`21:04`):** `rc=0`, `28.46 min`, peak `1.37 GiB` on `anwar_cpu2`. Verified `raw_outputs.zip` (`0e72c91c...`, 522,382 rows) and `run_complete.json` (`cbb6207d...`); sent to TOP 1 PERCENTT.
 - **Job 1 optional (`dc2_r51_w4_lambdamart_f01`) — DONE, VERIFIED, SENT (`21:50`):** reused warm `anwar_cpu2`, `rc=0`, `7.39 min`, peak `0.65 GiB`, `fit_count=4`. Verified `raw_outputs.zip` (`ab91c542...`) and `run_complete.json` (`c7adbd20...`); sent to TOP 1 PERCENTT. `UTIL-TOP6-01` left out (missed `22:00 WIB` cutoff).
