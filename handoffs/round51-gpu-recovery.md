@@ -1,6 +1,6 @@
 Status: active
 Needs user: no
-Updated: 2026-12-26 00:39
+Updated: 2026-12-26 01:29
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
@@ -10,7 +10,8 @@ Manage and verify Round 51 DataCrunch and domain base-model jobs across `anwar` 
 ## Current state
 All queues are idle (`0` active assignments, `0.00 CU/hr`; balances `xscripts5` `477.03 CU`, `anwar` `153.95 CU`).
 
-- **N-REFIT13 (live-bot synthetic check) — NOT STARTED (`00:39`):** requires dedicated CPU-only Linux VM with `>=10` usable cores (after cgroup quota/period) and `>=16 GiB` RAM, no GPU. Live probes confirmed no allocatable Colab CPU/TPU meets this: Standard CPU = `2` vCPUs (`12.67 GiB`, `~0.08 CU/hr`); High-RAM CPU = `8` vCPUs (`51.0 GiB`, `~0.26 CU/hr`, 503 on `xscripts5`); TPU `V5E1` (allocated & stopped cleanly on `xscripts5`, `0.00 CU` billed) = `3.43 CU/hr`, `44.58 GiB` RAM free, `225.31 GiB` disk free, no CUDA, `uv` preinstalled, `nproc=24`, **but `/sys/fs/cgroup/cpu.max = 400000 100000` caps it to `4` usable cores** (`<10`); TPU `V6E1` = HTTP 502 on both `xscripts5` and `anwar` (`300s` timeout). Reported facts to TOP 1 PERCENTT and DOT THINGS.
+- **`dc2_r51_w4_n_calendar` (first priority, replaces closed `N-REFIT13`) — WAITING ON FIXED `v2` ZIP (`01:29`):** verified `n_calendar_job_v1.zip` (`39,582 B`, SHA-256 `7e1e9bc0...`), synthetic only, no DEV upload, useful until Sun 27 Dec `12:00 WIB`. Paused before launch after catching two Colab bugs: (1) `job/run.sh` runs as `root` instead of dropping to `nobody` (official runner fails `"fuse never triggered"` as root); (2) `job/accept.py:266` hardcodes `--ping-url https://1.1.1.1` even when `NO_NETLOCK=1` (Colab forbids `unshare -Un`). Also probed `xscripts5` L4 (timed out, 0 sessions); earlier `anwar` L4 confirmed `12` usable cores (`parallel_5x2`, `52 GiB`, `2.73 CU/hr`). Asked TOP 1 PERCENTT for fixed `v2` ZIP and `anwar` L4 fallback approval.
+- **`N-REFIT13` — CLOSED (`01:23`):** TPU search stopped. Live probe recorded `V5E1` `nproc=24` but cgroup `cpu.max=400000 100000` (`4` usable cores, `3.43 CU/hr`) and `V6E1` HTTP 502 on both accounts.
 - **Job A (`dc2_r51_w4_l_ordtarget_f01_v2`) — DONE, VERIFIED, SENT (`21:04`):** `rc=0`, `28.46 min`, peak `1.37 GiB` on `anwar_cpu2`. Verified `raw_outputs.zip` (`0e72c91c...`, 522,382 rows) and `run_complete.json` (`cbb6207d...`); sent to TOP 1 PERCENTT.
 - **Job 1 optional (`dc2_r51_w4_lambdamart_f01`) — DONE, VERIFIED, SENT (`21:50`):** reused warm `anwar_cpu2`, `rc=0`, `7.39 min`, peak `0.65 GiB`, `fit_count=4`. Verified `raw_outputs.zip` (`ab91c542...`) and `run_complete.json` (`c7adbd20...`); sent to TOP 1 PERCENTT. `UTIL-TOP6-01` left out (missed `22:00 WIB` cutoff).
 - **Job B (`dc2_r51_w4_l_leafmonth_f01_v2`) — DONE, VERIFIED, SENT & CLOSED (`22:49`):** `rc=0`, `18.79 min`, peak `1.48 GiB` on `xscripts5`. Verified `raw_outputs.zip` (`f6220c47...`) and `run_complete.json` (`681447e2...`); received, verified, and scored by TOP 1 PERCENTT before `24:00 WIB`. VM stopped cleanly (`23:52`, `477.03 CU`).
