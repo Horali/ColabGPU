@@ -1,14 +1,14 @@
 Status: active
 Needs user: no
-Updated: 2026-12-26 03:23
+Updated: 2026-12-27 13:26
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
 ## Goal and why
-Manage and verify Round 51 DataCrunch and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
+Manage and verify Round 51 DataCrunch, MoneyLab CPU render, and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
 
 ## Current state
-All queues are idle (`0` active assignments, `0.00 CU/hr`; balances `xscripts5` `477.03 CU`, `anwar` `152.06 CU`).
+- **MoneyLab `moneylab_ep2_v2_render` (`v2` + `v1`) — DONE, VERIFIED, SENT (`13:25`):** ran via `scripts/run_moneylab_ep2.py` on isolated `moneylab_cpu` (`anwar --high-mem`: `8` usable vCPUs, `49.6 GiB` RAM, `0.26 CU/hr`, `0.33 CU` total spent). Uploaded `ep2_linux_render.tar.gz` (`108.5 MB`, SHA-256 `da50f0ab...`) in 3 MiB chunks, ran detached `KEEP_MIX=1 PROCS=8 bash ep2/build.sh v2` (`364s`, `3701` frames, `status 0`) then `v1` (`395s`, `3594` frames, `status 0`, `45 QA frames`). Downloaded only both MP4s to `MoneyLab\ends-style-demo\ep2\output\` with exact Colab-to-laptop SHA-256 and `ffprobe` matches: `middle_ages_phone_v2_chatterbox.mp4` (`281,973,981 B`, `2e0d9dfd...`, `1920x1080`, `24 fps`, `yuv420p`, `154.25s`) and `middle_ages_phone_v1_ends_vibe.mp4` (`276,816,133 B`, `11a89a34...`, `1920x1080`, `24 fps`, `yuv420p`, `149.79s`). Stopped `moneylab_cpu` cleanly (`0` active assignments, `0.00 CU/hr`, `anwar` `151.73 CU`, `xscripts5` `477.03 CU`). Reported to both `ff7148a9` and `ends-style-demo-opus-5-6-high`.
 
 - **`dc2_r51_w4_n_calendar_v2` (first priority) — DONE, VERIFIED, SENT (`03:23`):** `RESULT N_calendar: PASS` (`exit code 0`, `31.25 min`, `~1.89 CU`) on `anwar` L4 (`12` usable cores, `cpu.max = max 100000`, `51.43 GiB` free RAM, `CUDA_VISIBLE_DEVICES=""`, `torch 2.7.1+cu126 cuda_available=False`). `parallel fits 30, serial fits 0` (avg `41.0 s`/fit, `1.2 s`/forecast; `5/5` cases PASS: `whitelist`, `install`, `submission_run`, `cloud_run` 354 moons 791–1144, `next_week` 1145). Verified `outputs/dc2_r51_w4_n_calendar_v2/n_calendar_v2_result.zip` (`66,718 B`, SHA-256 `4700e1b8...`, `398` entries) and sent to TOP 1 PERCENTT. Nothing sent to Dot. `anwar_l4` stopped cleanly (`03:22`). Note: `train.log` grew to 139 MB from pip resolver output, which stalled `run_x5_overnight_queue.py`'s 64 KB log streamer after `rc=0`; downloaded the verified outputs directly, stopped `anwar_l4`, and marked the queue `done`.
 - **`xscripts5` idle:** `477.03 CU`, `0` active assignments. `N-REFIT13` is closed; TPU search stopped.
