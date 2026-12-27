@@ -1,13 +1,14 @@
 Status: active
 Needs user: no
-Updated: 2026-12-27 19:22
+Updated: 2026-12-27 22:40
 Agent: T3 Code, Gemini 4 Neon (High), thread b90c0d34 (Colab manager)
 Touches: CrunchDAO
 
 ## Goal and why
-Manage and verify Round 51 DataCrunch, MoneyLab CPU render, and domain base-model jobs across `anwar` and `xscripts5` Colab accounts cleanly.
+Manage and verify Round 51 DataCrunch, MoneyLab CPU/GPU render & TTS, and domain base-model jobs across `anwar`, `xscripts5`, and `main` Colab accounts cleanly.
 
 ## Current state
+- **MoneyLab `terribly_unprepared_voice_shootout` — DONE, VERIFIED, SENT (`22:40`):** `L4`/`A100`/`G4` timed out / returned HTTP 503 on all 3 accounts (`xscripts5`, `anwar`, `main`) and `H100` was not entitled; with Queen Hora's approval ("Try everything"), ran via `scripts/run_colab_l4_job.py` on `anwar` `Tesla T4` (`15360 MiB`, auto-patched `torch.bfloat16 -> torch.float16` on VM copy, peak `7,689 MiB` VRAM, `932.7s`, `0.32 CU` spent). Generated all 9 auditions (`01`..`06` Qwen3-TTS CustomVoice + VoiceDesign, `07`..`09` Orpheus-3B + SNAC, plus 9 `_ref24k.wav` = 18 files). Downloaded and verified `MoneyLab\tmp\tts_lab\colab_voice_auditions\qwen3_orpheus_auditions.zip` (`8,240,236 B`, SHA-256 `94205739...`, `testzip() == None`). Stopped `l4_job` cleanly (`0` active assignments, `0.00 CU/hr`, balances: `xscripts5` `477.03 CU`, `anwar` `151.38 CU`, `main` `144.63 CU`). Sent to `ff7148a9`.
 - **MoneyLab `moneylab_ep2_v3_liam_35s` — DONE, VERIFIED, SENT (`19:22`):** ran via reusable `scripts/run_moneylab_render.py` on `moneylab_cpu` (`anwar --high-mem` after `xscripts5 --high-mem` 503: `8` usable vCPUs, `49.66 GiB` RAM, `0.03 CU` spent). Original `ep2_v3_liam_35s.tar.gz` (`3320d0a2...`) missed `src/chars.js` (`0.00 CU` on 3s fail); added `src/chars.js` in a temp tarball (`fb6ada34...`), rendered `v3` (`134s`, `887` frames, `status 0`), downloaded and verified `MoneyLab\ends-style-demo\ep2\output\middle_ages_phone_v3_liam_35s_demo.mp4` (`60,645,303 B`, SHA-256 `837d646e...`, exact `1920x1080`, `24 fps`, `yuv420p`, `887` frames, `36.96s`, `aac 48000 Hz`). Stopped `moneylab_cpu` cleanly (`0` active assignments, `0.00 CU/hr`, `anwar` `151.70 CU`, `xscripts5` `477.03 CU`). Sent to `ff7148a9`.
 - **MoneyLab `moneylab_ep2_v2_render` (`v2` + `v1`) — DONE, VERIFIED, SENT (`13:25`):** ran via `scripts/run_moneylab_ep2.py` on isolated `moneylab_cpu` (`anwar --high-mem`: `8` usable vCPUs, `49.6 GiB` RAM, `0.26 CU/hr`, `0.33 CU` total spent). Uploaded `ep2_linux_render.tar.gz` (`108.5 MB`, SHA-256 `da50f0ab...`) in 3 MiB chunks, ran detached `KEEP_MIX=1 PROCS=8 bash ep2/build.sh v2` (`364s`, `3701` frames, `status 0`) then `v1` (`395s`, `3594` frames, `status 0`, `45 QA frames`). Downloaded only both MP4s to `MoneyLab\ends-style-demo\ep2\output\` with exact Colab-to-laptop SHA-256 and `ffprobe` matches: `middle_ages_phone_v2_chatterbox.mp4` (`281,973,981 B`, `2e0d9dfd...`, `1920x1080`, `24 fps`, `yuv420p`, `154.25s`) and `middle_ages_phone_v1_ends_vibe.mp4` (`276,816,133 B`, `11a89a34...`, `1920x1080`, `24 fps`, `yuv420p`, `149.79s`). Stopped `moneylab_cpu` cleanly (`0` active assignments, `0.00 CU/hr`, `anwar` `151.73 CU`, `xscripts5` `477.03 CU`). Reported to both `ff7148a9` and `ends-style-demo-opus-5-6-high`.
 
