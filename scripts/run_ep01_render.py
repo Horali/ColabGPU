@@ -47,8 +47,9 @@ ACCOUNTS: dict[str, dict[str, str]] = {
     },
 }
 
-UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024   # 2 MiB chunks
-DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024  # 8 MiB chunks
+UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024    # 2 MiB chunks
+DOWNLOAD_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB chunks
+PARALLEL_XFER = 4
 
 
 class Ep01Runner:
@@ -241,37 +242,30 @@ print('__JSON__' + json.dumps(info))
         upload_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 source {shlex.quote(info['env'])}
-CFG={shlex.quote(info['cfg'])}
+export CFG={shlex.quote(info['cfg'])}
 TMPD=$(mktemp -d /tmp/ep01_up_XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 split -b {UPLOAD_CHUNK_BYTES} -d -a 4 {shlex.quote(wsl_src)} "$TMPD/part_"
-FILES=("$TMPD"/part_*)
-TOTAL=${{#FILES[@]}}
-t0=$(date +%s)
-idx=0
-for f in "${{FILES[@]}}"; do
-  idx=$((idx + 1))
+export TOTAL=$(ls -1 "$TMPD"/part_* | wc -l)
+export T0=$(date +%s)
+upload_one() {{
+  local f="$1"
+  local bn
   bn=$(basename "$f")
-  ok=0
   for attempt in 1 2 3 4 5; do
     if colab --config "$CFG" upload -s {SESSION} "$f" "/content/.up_ep01/$bn" >/dev/null 2>&1; then
-      ok=1
-      break
+      echo "[wsl-up] done $bn ($(( $(date +%s) - T0 ))s)"
+      return 0
     fi
-    echo "[wsl-up] retry $attempt for $bn ($idx/$TOTAL)" >&2
+    echo "[wsl-up] retry $attempt for $bn" >&2
     sleep $((attempt * 3))
   done
-  if [ "$ok" -ne 1 ]; then
-    echo "[wsl-up] FAILED on $bn ($idx/$TOTAL)" >&2
-    exit 1
-  fi
-  if [ $((idx % 10)) -eq 0 ] || [ "$idx" -eq "$TOTAL" ]; then
-    now=$(date +%s)
-    dt=$((now - t0))
-    [ "$dt" -lt 1 ] && dt=1
-    echo "[wsl-up] uploaded $idx/$TOTAL chunks (${{dt}}s elapsed)"
-  fi
-done
+  echo "[wsl-up] FAILED on $bn" >&2
+  return 1
+}}
+export -f upload_one
+ls -1 "$TMPD"/part_* | xargs -P {PARALLEL_XFER} -I {{}} bash -c 'upload_one "$1"' _ {{}}
+echo "[wsl-up] all $TOTAL chunks uploaded in $(( $(date +%s) - T0 ))s"
 """
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -286,9 +280,8 @@ done
             sh_tmp = Path(tf.name)
         try:
             proc = self.run_wsl_bash(f"bash {shlex.quote(self.win_to_wsl(sh_tmp))}", timeout_s=1800.0, check=True)
-            for ln in proc.stdout.splitlines():
-                if ln.strip():
-                    self.log(ln.strip())
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            self.log(lines[-1] if lines else "[wsl-up] upload finished")
         finally:
             sh_tmp.unlink(missing_ok=True)
 
@@ -522,29 +515,34 @@ print('__JSON__' + json.dumps({{'chunks': idx, 'size': sz}}))
         dl_script = f"""#!/usr/bin/env bash
 set -euo pipefail
 source {shlex.quote(info['env'])}
-CFG={shlex.quote(info['cfg'])}
-TMPD=$(mktemp -d /tmp/ep01_dl_XXXXXX)
+export CFG={shlex.quote(info['cfg'])}
+export TMPD=$(mktemp -d /tmp/ep01_dl_XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
-: > {shlex.quote(wsl_dest_tmp)}
-for idx in $(seq 0 $(( {n_chunks} - 1 ))); do
+export T0=$(date +%s)
+dl_one() {{
+  local idx="$1"
+  local tag
   tag=$(printf "dl_%04d" "$idx")
-  ok=0
   for attempt in 1 2 3 4 5; do
     if colab --config "$CFG" download -s {SESSION} "/content/.dl_ep01/$tag" "$TMPD/$tag" >/dev/null 2>&1; then
-      ok=1
-      break
+      echo "[wsl-dl] done $tag ($(( $(date +%s) - T0 ))s)"
+      return 0
     fi
     echo "[wsl-dl] retry $attempt for $tag" >&2
     sleep $((attempt * 3))
   done
-  if [ "$ok" -ne 1 ]; then
-    echo "[wsl-dl] FAILED on $tag" >&2
-    exit 1
-  fi
+  echo "[wsl-dl] FAILED on $tag" >&2
+  return 1
+}}
+export -f dl_one
+seq 0 $(( {n_chunks} - 1 )) | xargs -P {PARALLEL_XFER} -I {{}} bash -c 'dl_one "$1"' _ {{}}
+: > {shlex.quote(wsl_dest_tmp)}
+for idx in $(seq 0 $(( {n_chunks} - 1 ))); do
+  tag=$(printf "dl_%04d" "$idx")
   cat "$TMPD/$tag" >> {shlex.quote(wsl_dest_tmp)}
   rm -f "$TMPD/$tag"
-  echo "[wsl-dl] downloaded $((idx + 1))/{n_chunks}"
 done
+echo "[wsl-dl] all {n_chunks} chunks downloaded & assembled in $(( $(date +%s) - T0 ))s"
 """
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -558,10 +556,9 @@ done
             tf.write(dl_script)
             sh_tmp = Path(tf.name)
         try:
-            proc = self.run_wsl_bash(f"bash {shlex.quote(self.win_to_wsl(sh_tmp))}", timeout_s=1800.0, check=True)
-            for ln in proc.stdout.splitlines():
-                if ln.strip():
-                    self.log(ln.strip())
+            proc = self.run_wsl_bash(f"bash {shlex.quote(self.win_to_wsl(sh_tmp))}", timeout_s=3600.0, check=True)
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+            self.log(lines[-1] if lines else "[wsl-dl] download finished")
         finally:
             sh_tmp.unlink(missing_ok=True)
             try:
