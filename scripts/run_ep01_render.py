@@ -596,19 +596,64 @@ echo "[wsl-dl] all {n_chunks} chunks downloaded & assembled in $(( $(date +%s) -
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--phase", choices=["setup-test", "full-build", "stop"], required=True)
+    ap.add_argument("--phase", choices=["setup-test", "full-build", "download-only", "stop"], required=True)
     ap.add_argument("--pack", default=r"C:\Users\child\PROJECTS\TerriblyUnprepared\episodes\ep01-middle-ages-phone-10m\work\ep01_render_pack.tar.gz")
     ap.add_argument("--sha256", default="")
     ap.add_argument("--local-out", default=r"C:\Users\child\PROJECTS\TerriblyUnprepared\episodes\ep01-middle-ages-phone-10m\output\ep01_middle_ages_phone_1080p24.mp4")
     ap.add_argument("--accounts", nargs="+", default=["xscripts5", "anwar"])
     ap.add_argument("--max-cu", type=float, default=1.5)
     ap.add_argument("--reupload", action="store_true")
+    ap.add_argument("--cu-start", type=float, default=None)
     args = ap.parse_args()
 
     if args.phase == "stop":
         for acct in args.accounts:
             r = Ep01Runner(account=acct)
             print(json.dumps(r.stop_session(), indent=2))
+        return 0
+
+    if args.phase == "download-only":
+        acct = args.accounts[0]
+        runner = Ep01Runner(account=acct)
+        stop_info: dict[str, Any] = {}
+        try:
+            st_py = """
+import json, pathlib
+st_f = pathlib.Path('/content/ep01_full_status.json')
+st = json.loads(st_f.read_text()) if st_f.is_file() else None
+print('__JSON__' + json.dumps({'status': st}))
+"""
+            build_st = runner.parse_json_marker(runner.exec_py(st_py, timeout_s=90.0))["status"]
+            if not build_st or build_st.get("state") != "done" or build_st.get("rc") != 0:
+                raise RuntimeError(f"Remote build not done: {build_st}")
+            local_dest = Path(args.local_out)
+            local_sha = runner.download_mp4_fast(build_st["remote_path"], local_dest, int(build_st["size"]), build_st["sha256"])
+            try:
+                runner.run_colab(["download", "-s", SESSION, f"{REMOTE_DIR}/work/build.log", runner.win_to_wsl(OUT_META / "remote_build.log")], timeout_s=120.0, check=False)
+            except Exception:
+                pass
+        finally:
+            stop_info = runner.stop_session()
+
+        cu_end = stop_info.get("cu_end")
+        cu_used = round(args.cu_start - cu_end, 3) if (args.cu_start is not None and cu_end is not None) else None
+        summary = {
+            "account": runner.account,
+            "local_path": str(local_dest),
+            "size_bytes": local_dest.stat().st_size,
+            "remote_sha256": build_st["sha256"],
+            "local_sha256": local_sha,
+            "sha256_match": local_sha.lower() == build_st["sha256"].lower(),
+            "elapsed_s": build_st["elapsed_s"],
+            "ffprobe_csv": build_st["ffprobe_csv"],
+            "cu_start": args.cu_start,
+            "cu_end": cu_end,
+            "cu_used": cu_used,
+            "post_stop": stop_info,
+        }
+        (OUT_META / "final_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print("__FULL_BUILD_DONE__")
+        print(json.dumps(summary, indent=2))
         return 0
 
     if args.phase == "setup-test":
